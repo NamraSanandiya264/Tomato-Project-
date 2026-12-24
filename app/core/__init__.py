@@ -26,12 +26,11 @@ from app.core.errors import (
     register_exception_handlers,
 )
 from app.core.security import (
-    TokenPayload,
     UserRole,
     create_access_token,
     decode_access_token,
-    get_current_actor,
-    require_roles,
+    get_current_user,
+    require_role,
     verify_webhook_signature,
 )
 
@@ -44,7 +43,6 @@ __all__ = [
     "NotFoundError",
     "RIDERS_LOCATIONS_KEY",
     "RateLimitError",
-    "TokenPayload",
     "UnauthorizedError",
     "UserRole",
     "ValidationError",
@@ -52,7 +50,7 @@ __all__ = [
     "close_redis",
     "create_access_token",
     "decode_access_token",
-    "get_current_actor",
+    "get_current_user",
     "get_db",
     "get_engine",
     "get_redis",
@@ -61,7 +59,7 @@ __all__ = [
     "order_track_channel",
     "order_tried_riders_key",
     "register_exception_handlers",
-    "require_roles",
+    "require_role",
     "rider_online_key",
     "verify_webhook_signature",
 ]

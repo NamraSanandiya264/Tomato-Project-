@@ -1,1 +1,47 @@
 """FastAPI application entrypoint, /docs, exception handlers, and lifespan."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.api.eval_hooks import router as eval_hooks_router
+from app.api.orders import router as orders_router
+from app.api.payments import router as payments_router
+from app.core.database import close_db, close_redis
+from app.core.errors import register_exception_handlers
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Manage startup and graceful shutdown of DB and Redis connections."""
+    yield
+    await close_redis()
+    await close_db()
+
+
+def create_app() -> FastAPI:
+    """Construct and configure the Tomato Live FastAPI application."""
+    application = FastAPI(
+        title="Tomato Live API",
+        description="Real-time order dispatch, tracking, payments, and AI support backend.",
+        version="0.1.0",
+        docs_url="/docs",
+        redoc_url="/redoc",
+        openapi_url="/openapi.json",
+        lifespan=lifespan,
+    )
+
+    register_exception_handlers(application)
+    application.include_router(eval_hooks_router, prefix="/api", tags=["Evaluation"])
+    application.include_router(orders_router, prefix="/api", tags=["Orders"])
+    application.include_router(payments_router, prefix="/api", tags=["Payments"])
+
+    @application.get("/health", tags=["Health"])
+    async def health_check() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return application
+
+
+app = create_app()

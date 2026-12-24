@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRY_MINUTES: int = 1440
     WEBHOOK_SECRET: str = "whsec_aiopen_r2_test"
-    WEBHOOK_TOLERANCE_SECONDS: int | None = None
+    WEBHOOK_TOLERANCE_SECONDS: int = 300
 
     # Evaluation hooks
     ENABLE_EVAL_HOOKS: bool = False
