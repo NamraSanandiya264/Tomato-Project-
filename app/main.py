@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from app.api.eval_hooks import router as eval_hooks_router
 from app.api.orders import router as orders_router
 from app.api.payments import router as payments_router
+from app.api.riders import router as riders_router
 from app.core.database import close_db, close_redis
 from app.core.errors import register_exception_handlers
 
@@ -36,6 +37,7 @@ def create_app() -> FastAPI:
     application.include_router(eval_hooks_router, prefix="/api", tags=["Evaluation"])
     application.include_router(orders_router, prefix="/api", tags=["Orders"])
     application.include_router(payments_router, prefix="/api", tags=["Payments"])
+    application.include_router(riders_router, prefix="/api", tags=["Riders"])
 
     @application.get("/health", tags=["Health"])
     async def health_check() -> dict[str, str]:
