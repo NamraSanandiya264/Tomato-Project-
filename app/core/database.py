@@ -3,6 +3,7 @@
 from collections.abc import AsyncGenerator
 
 import redis.asyncio as aioredis
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -31,6 +32,16 @@ def order_track_channel(order_id: str) -> str:
 def order_tried_riders_key(order_id: str) -> str:
     """Return Redis Set key tracking riders already offered an order."""
     return f"order:tried_riders:{order_id}"
+
+
+def order_tried_reset_key(order_id: str) -> str:
+    """Return Redis cooldown lock key for resetting an order's tried riders set."""
+    return f"order:tried_reset:{order_id}"
+
+
+def dispatch_queued_key(order_id: str) -> str:
+    """Return Redis deduplication key guarding stuck-order re-enqueueing."""
+    return f"dispatch:queued:{order_id}"
 
 
 class Base(DeclarativeBase):
@@ -80,7 +91,11 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 def create_redis_client(url: str | None = None) -> aioredis.Redis:
     """Instantiate an async Redis client with UTF-8 string decoding."""
     resolved_url = url or get_settings().REDIS_URL
-    return aioredis.from_url(resolved_url, decode_responses=True)
+    return aioredis.from_url(
+        resolved_url,
+        decode_responses=True,
+        max_connections=100,
+    )
 
 
 def get_redis_client() -> aioredis.Redis:
@@ -97,11 +112,20 @@ async def get_redis() -> aioredis.Redis:
 
 
 async def init_db() -> None:
-    """Create PostgreSQL tables idempotently on startup if they do not exist."""
+    """Create PostgreSQL tables and partial indexes idempotently on startup."""
     import app.models.tables  # noqa: F401
 
     async with get_engine().begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(
+            text(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_one_pending_offer_per_order
+                ON dispatch_offers (order_id)
+                WHERE status = 'PENDING'
+                """
+            )
+        )
 
 
 async def close_db() -> None:

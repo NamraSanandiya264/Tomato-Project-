@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -261,6 +262,12 @@ class DispatchOffer(Base):
         ),
         Index("idx_offers_rider_pending", "rider_id", "status", "expires_at"),
         Index("idx_offers_order", "order_id", "status"),
+        Index(
+            "idx_one_pending_offer_per_order",
+            "order_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

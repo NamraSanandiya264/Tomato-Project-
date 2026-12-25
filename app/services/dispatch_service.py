@@ -1,17 +1,21 @@
 """Atomic dispatch offer creation, acceptance transaction, and expiration service."""
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import redis.asyncio as aioredis
-from sqlalchemy import func, select, update
+from sqlalchemy import String, bindparam, func, select, text, update
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.database import (
     DISPATCH_QUEUE_KEY,
     order_track_channel,
+    order_tried_reset_key,
     order_tried_riders_key,
 )
 from app.core.errors import ConflictError, NotFoundError
@@ -28,6 +32,8 @@ from app.services.location_service import (
     find_nearest_online_riders,
     get_rider_coordinates,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -81,20 +87,61 @@ async def create_offer_for_order(
     tried_riders = await redis.smembers(order_tried_riders_key(order_id))
     remaining = [rid for rid in candidates if rid not in tried_riders]
     if not remaining:
+        acquired = await redis.set(
+            order_tried_reset_key(order_id),
+            "1",
+            nx=True,
+            ex=30,
+        )
+        if acquired:
+            await redis.delete(order_tried_riders_key(order_id))
         return None
 
-    eligible_rows = (
+    eligibility_stmt = text(
+        """
+        SELECT r.id
+        FROM riders r
+        WHERE r.id = ANY(:candidate_rider_ids)
+          AND (
+              r.active_order_count + (
+                  SELECT COUNT(*)
+                  FROM dispatch_offers d
+                  WHERE d.rider_id = r.id
+                    AND d.status = 'PENDING'
+                    AND d.expires_at > NOW()
+              )
+          ) < r.capacity
+        ORDER BY array_position(:candidate_rider_ids, r.id)
+        LIMIT 1
+        """
+    ).bindparams(bindparam("candidate_rider_ids", type_=ARRAY(String(64))))
+
+    chosen_rider_id = (
+        await db.execute(eligibility_stmt, {"candidate_rider_ids": remaining})
+    ).scalar_one_or_none()
+    if chosen_rider_id is None:
+        return None
+
+    rider = (
         await db.execute(
-            select(Rider.id).where(
-                Rider.id.in_(remaining),
-                Rider.active_order_count < Rider.capacity,
+            select(Rider)
+            .where(Rider.id == chosen_rider_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if rider is None:
+        return None
+
+    pending_for_rider = (
+        await db.execute(
+            select(func.count(DispatchOffer.id)).where(
+                DispatchOffer.rider_id == chosen_rider_id,
+                DispatchOffer.status == OfferStatus.PENDING.value,
+                DispatchOffer.expires_at > func.now(),
             )
         )
-    ).scalars().all()
-    eligible_set = set(eligible_rows)
-
-    chosen_rider_id = next((rid for rid in remaining if rid in eligible_set), None)
-    if chosen_rider_id is None:
+    ).scalar_one()
+    if rider.active_order_count + int(pending_for_rider or 0) >= rider.capacity:
         return None
 
     offer = DispatchOffer(
@@ -108,6 +155,12 @@ async def create_offer_for_order(
     try:
         db.add(offer)
         await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        logger.debug(
+            "Skipped duplicate live offer creation for order %s", order_id
+        )
+        return None
     except Exception:
         await db.rollback()
         raise

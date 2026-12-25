@@ -6,13 +6,14 @@ import signal
 from datetime import UTC, datetime
 
 import redis.asyncio as aioredis
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.database import (
     DISPATCH_QUEUE_KEY,
     close_db,
     close_redis,
+    dispatch_queued_key,
     get_redis_client,
     get_session_factory,
     init_db,
@@ -29,8 +30,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("dispatch_worker")
 
-RETRY_BACKOFF_SECONDS = 3.0
 SWEEP_INTERVAL_SECONDS = 2.0
+RECOVER_STUCK_INTERVAL_SECONDS = 5.0
 
 
 async def _should_retry_order(db: AsyncSession, order_id: str) -> bool:
@@ -53,22 +54,6 @@ async def _should_retry_order(db: AsyncSession, order_id: str) -> bool:
         )
     ).scalar_one_or_none()
     return active_offer is None
-
-
-async def _requeue_after_backoff(
-    redis: aioredis.Redis,
-    order_id: str,
-    stop_event: asyncio.Event,
-    delay: float = RETRY_BACKOFF_SECONDS,
-) -> None:
-    try:
-        await asyncio.wait_for(stop_event.wait(), timeout=delay)
-    except TimeoutError:
-        pass
-    except asyncio.CancelledError:
-        await redis.rpush(DISPATCH_QUEUE_KEY, order_id)
-        raise
-    await redis.rpush(DISPATCH_QUEUE_KEY, order_id)
 
 
 async def recover_unassigned_ready_orders(
@@ -114,8 +99,10 @@ async def recover_unassigned_ready_orders(
     recovered = 0
     for oid in ready_ids:
         if oid not in queued and oid not in active_offer_order_ids:
-            await r.rpush(DISPATCH_QUEUE_KEY, oid)
-            recovered += 1
+            acquired = await r.set(dispatch_queued_key(oid), "1", nx=True, ex=15)
+            if acquired:
+                await r.rpush(DISPATCH_QUEUE_KEY, oid)
+                recovered += 1
     return recovered
 
 
@@ -127,57 +114,44 @@ async def consume_dispatch_queue(
     """Continuously pop `order_id`s from `dispatch:queue` and create rider offers."""
     sf = session_factory or get_session_factory()
     r = redis or get_redis_client()
-    retry_tasks: set[asyncio.Task[None]] = set()
 
-    try:
-        while not stop_event.is_set():
-            try:
-                item = await r.blpop(DISPATCH_QUEUE_KEY, timeout=1)
-                if item is None:
-                    continue
-                _, raw_order_id = item
-                order_id = str(raw_order_id)
+    while not stop_event.is_set():
+        try:
+            item = await r.blpop(DISPATCH_QUEUE_KEY, timeout=1)
+            if item is None:
+                continue
+            _, raw_order_id = item
+            order_id = str(raw_order_id)
 
-                async with sf() as db:
-                    offer = await create_offer_for_order(db, r, order_id)
-                    if offer is not None:
+            async with sf() as db:
+                offer = await create_offer_for_order(db, r, order_id)
+                if offer is not None:
+                    logger.info(
+                        "Created offer %s for order %s -> rider %s",
+                        offer.id,
+                        offer.order_id,
+                        offer.rider_id,
+                    )
+                else:
+                    retry = await _should_retry_order(db, order_id)
+                    if retry:
                         logger.info(
-                            "Created offer %s for order %s -> rider %s",
-                            offer.id,
-                            offer.order_id,
-                            offer.rider_id,
+                            "No eligible rider currently available for order %s; will retry via recovery loop",
+                            order_id,
                         )
                     else:
-                        retry = await _should_retry_order(db, order_id)
-                        if retry:
-                            logger.info(
-                                "No eligible rider currently available for order %s; retrying in %.1fs",
-                                order_id,
-                                RETRY_BACKOFF_SECONDS,
-                            )
-                            task = asyncio.create_task(
-                                _requeue_after_backoff(r, order_id, stop_event)
-                            )
-                            retry_tasks.add(task)
-                            task.add_done_callback(retry_tasks.discard)
-                        else:
-                            logger.debug(
-                                "Skipped dispatch for order %s (not READY, already assigned, or active offer exists)",
-                                order_id,
-                            )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Error while consuming dispatch queue")
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=1.0)
-                except TimeoutError:
-                    pass
-    finally:
-        for task in list(retry_tasks):
-            task.cancel()
-        if retry_tasks:
-            await asyncio.gather(*retry_tasks, return_exceptions=True)
+                        logger.debug(
+                            "Skipped dispatch for order %s (not READY, already assigned, or active offer exists)",
+                            order_id,
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error while consuming dispatch queue")
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
 
 
 async def sweep_expired_offers(
@@ -212,8 +186,71 @@ async def sweep_expired_offers(
             pass
 
 
+async def recover_stuck_orders(
+    stop_event: asyncio.Event,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    redis: aioredis.Redis | None = None,
+) -> None:
+    """Periodically find stuck READY unassigned orders and enqueue them safely."""
+    sf = session_factory or get_session_factory()
+    r = redis or get_redis_client()
+
+    stuck_stmt = text(
+        """
+        SELECT o.id
+        FROM orders o
+        WHERE o.status = 'READY'
+          AND o.assigned_rider_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM dispatch_offers d
+              WHERE d.order_id = o.id
+                AND d.status = 'PENDING'
+                AND d.expires_at > NOW()
+          )
+          AND o.updated_at <= NOW() - INTERVAL '5 seconds'
+        ORDER BY o.updated_at ASC
+        LIMIT 50
+        """
+    )
+
+    while not stop_event.is_set():
+        try:
+            async with sf() as db:
+                stuck_order_ids = list((await db.execute(stuck_stmt)).scalars().all())
+
+            enqueued = 0
+            for order_id in stuck_order_ids:
+                acquired = await r.set(
+                    dispatch_queued_key(order_id),
+                    "1",
+                    nx=True,
+                    ex=15,
+                )
+                if acquired:
+                    await r.rpush(DISPATCH_QUEUE_KEY, order_id)
+                    enqueued += 1
+
+            if enqueued > 0:
+                logger.info(
+                    "Recovered %d stuck READY order(s) into dispatch queue",
+                    enqueued,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error while recovering stuck READY orders")
+
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=RECOVER_STUCK_INTERVAL_SECONDS,
+            )
+        except TimeoutError:
+            pass
+
+
 async def run_worker() -> None:
-    """Run dispatch consumer and expiration sweeper until SIGINT/SIGTERM."""
+    """Run dispatch consumer, offer sweeper, and stuck-order recovery until SIGINT/SIGTERM."""
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -232,6 +269,7 @@ async def run_worker() -> None:
         await asyncio.gather(
             consume_dispatch_queue(stop_event),
             sweep_expired_offers(stop_event),
+            recover_stuck_orders(stop_event),
         )
     finally:
         logger.info("Shutting down Tomato Live dispatch worker")

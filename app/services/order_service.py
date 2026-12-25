@@ -14,6 +14,8 @@ from app.core.database import DISPATCH_QUEUE_KEY, order_track_channel
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from app.core.security import UserRole
 from app.models.tables import (
+    DispatchOffer,
+    OfferStatus,
     Order,
     OrderStatus,
     OrderStatusHistory,
@@ -189,6 +191,20 @@ def _ensure_transition_ownership(
         )
 
 
+async def _decrement_rider_capacity_locked(
+    db: AsyncSession,
+    rider_id: str,
+) -> None:
+    """Lock the rider row and decrement active_order_count safely (>= 0)."""
+    rider = (
+        await db.execute(
+            select(Rider).where(Rider.id == rider_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if rider is not None:
+        rider.active_order_count = max(rider.active_order_count - 1, 0)
+
+
 async def transition_order_status(
     db: AsyncSession,
     redis: aioredis.Redis,
@@ -266,19 +282,26 @@ async def transition_order_status(
     )
 
     try:
-        if (
-            previous_status == OrderStatus.PICKED_UP.value
-            and target_status == OrderStatus.DELIVERED.value
+        if target_status == OrderStatus.CANCELLED.value:
+            await db.execute(
+                update(DispatchOffer)
+                .where(
+                    DispatchOffer.order_id == order.id,
+                    DispatchOffer.status == OfferStatus.PENDING.value,
+                )
+                .values(status=OfferStatus.CANCELLED.value)
+            )
+            if order.assigned_rider_id is not None:
+                await _decrement_rider_capacity_locked(
+                    db, order.assigned_rider_id
+                )
+                order.assigned_rider_id = None
+        elif (
+            target_status == OrderStatus.DELIVERED.value
             and order.assigned_rider_id is not None
         ):
-            await db.execute(
-                update(Rider)
-                .where(
-                    Rider.id == order.assigned_rider_id,
-                    Rider.active_order_count > 0,
-                )
-                .values(active_order_count=Rider.active_order_count - 1)
-            )
+            await _decrement_rider_capacity_locked(db, order.assigned_rider_id)
+
         db.add(history)
         await db.commit()
     except Exception:
