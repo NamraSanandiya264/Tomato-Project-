@@ -1,16 +1,41 @@
 import React, { useState } from 'react';
-import { CheckCircle2, ChefHat, Loader2, Utensils, XCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChefHat,
+  CreditCard,
+  Loader2,
+  Utensils,
+  XCircle,
+} from 'lucide-react';
 import { updateOrderStatus } from '../api/client.js';
 
 export default function RestaurantPanel({
   actors,
   activeOrder,
   onOrderChange,
+  onSimulatePayment,
   onLog,
   onError,
 }) {
   const restaurant = actors?.restaurants?.[0] || null;
   const [busyStatus, setBusyStatus] = useState(null);
+  const [webhookSecret, setWebhookSecret] = useState(
+    import.meta.env.VITE_WEBHOOK_SECRET || '',
+  );
+  const [paying, setPaying] = useState(false);
+
+  async function handlePayClick() {
+    if (!onSimulatePayment || !activeOrder) return;
+    setPaying(true);
+    onError?.(null);
+    try {
+      await onSimulatePayment(webhookSecret);
+    } catch (err) {
+      onError?.(`Payment webhook failed (${err.status || 'NET'}): ${err.message}`);
+    } finally {
+      setPaying(false);
+    }
+  }
 
   const status = activeOrder?.status || null;
   const canAccept = Boolean(restaurant && activeOrder && status === 'PLACED');
@@ -90,10 +115,47 @@ export default function RestaurantPanel({
             </div>
             <div className="col-span-2 rounded-lg bg-slate-900/80 p-2">
               <div className="text-[10px] text-slate-500">Total</div>
-              <div className="font-mono font-semibold text-emerald-300">
-                ₹{Number(activeOrder.total).toFixed(2)}
+              <div className="flex items-center justify-between">
+                <span className="font-mono font-semibold text-emerald-300">
+                  ₹{Number(activeOrder.total).toFixed(2)}
+                </span>
+                {activeOrder.payment_status === 'SUCCEEDED' && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
+                    <CheckCircle2 className="h-3 w-3" />
+                    PAID
+                  </span>
+                )}
               </div>
             </div>
+
+            {activeOrder.payment_status === 'PENDING' && (
+              <div className="col-span-2 space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                  <CreditCard className="h-3.5 w-3.5" />
+                  Simulate Payment
+                </div>
+                <input
+                  type="password"
+                  value={webhookSecret}
+                  onChange={(e) => setWebhookSecret(e.target.value)}
+                  placeholder="Enter WEBHOOK_SECRET"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={paying || !webhookSecret.trim()}
+                  onClick={handlePayClick}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {paying ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CreditCard className="h-3.5 w-3.5" />
+                  )}
+                  {paying ? 'Sending Webhook...' : 'Pay Order (Webhook)'}
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <p className="text-xs text-slate-500">

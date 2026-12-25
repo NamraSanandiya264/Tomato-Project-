@@ -3,7 +3,9 @@ import { AlertTriangle, X } from 'lucide-react';
 import {
   API_BASE_URL,
   checkHealth,
+  getOrder,
   seedEvalActors,
+  simulatePaymentWebhook,
   streamOrderTracking,
 } from './api/client.js';
 import Header from './components/Header.jsx';
@@ -85,6 +87,19 @@ export default function App() {
 
   const customerToken = actors?.customers?.[0]?.token || null;
   const activeOrderId = activeOrder?.id || null;
+
+  const handleSimulatePayment = useCallback(
+    async (secret) => {
+      if (!activeOrder) return;
+      setError(null);
+      await simulatePaymentWebhook(activeOrder, secret, appendLog);
+      if (customerToken) {
+        const refreshed = await getOrder(activeOrder.id, customerToken, appendLog);
+        setActiveOrder(refreshed);
+      }
+    },
+    [activeOrder, customerToken, appendLog],
+  );
 
   useEffect(() => {
     if (!activeOrderId || !customerToken) {
@@ -182,6 +197,7 @@ export default function App() {
             actors={actors}
             activeOrder={activeOrder}
             onOrderChange={setActiveOrder}
+            onSimulatePayment={handleSimulatePayment}
             onLog={appendLog}
             onError={setError}
           />

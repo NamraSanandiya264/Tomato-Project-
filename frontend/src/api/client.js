@@ -192,6 +192,129 @@ export async function askSupport(orderId, question, token, onLog) {
 }
 
 /**
+ * Sign and send POST /api/payments/webhook directly from the browser
+ * using the Web Crypto API (HMAC-SHA256 over `${t}.${rawBody}`).
+ */
+export async function simulatePaymentWebhook(order, webhookSecret, onLog) {
+  const path = '/api/payments/webhook';
+  const url = `${API_BASE_URL}${path}`;
+  const secret = (webhookSecret || '').trim();
+  if (!secret) {
+    const error = {
+      status: 400,
+      message: 'Please enter the webhook secret before simulating payment.',
+      data: null,
+    };
+    onLog?.({
+      type: 'error',
+      method: 'POST',
+      path,
+      status: 400,
+      message: error.message,
+    });
+    throw error;
+  }
+
+  const eventId = `evt_${
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().slice(0, 12)
+      : Math.random().toString(36).slice(2, 14)
+  }`;
+  const payload = {
+    id: eventId,
+    type: 'payment.succeeded',
+    data: {
+      order_id: order.id,
+      amount: Number(order.total),
+    },
+  };
+  const rawBody = JSON.stringify(payload);
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signatureBuffer = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    encoder.encode(`${timestamp}.${rawBody}`),
+  );
+  const hexDigest = Array.from(new Uint8Array(signatureBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  const signatureHeader = `t=${timestamp},v1=${hexDigest}`;
+
+  const startedAt = performance.now();
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Signature': signatureHeader,
+      },
+      body: rawBody,
+    });
+  } catch (networkErr) {
+    const durationMs = Math.round(performance.now() - startedAt);
+    const error = {
+      status: 0,
+      message: networkErr?.message || 'Network error',
+      data: null,
+    };
+    onLog?.({
+      type: 'error',
+      method: 'POST',
+      path,
+      status: 0,
+      durationMs,
+      message: error.message,
+    });
+    throw error;
+  }
+
+  const durationMs = Math.round(performance.now() - startedAt);
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const message =
+      data?.error?.message ||
+      data?.detail ||
+      `Webhook failed with status ${response.status}`;
+    const error = { status: response.status, message, data };
+    onLog?.({
+      type: 'error',
+      method: 'POST',
+      path,
+      status: response.status,
+      durationMs,
+      message,
+    });
+    throw error;
+  }
+
+  onLog?.({
+    type: 'http',
+    method: 'POST',
+    path,
+    status: response.status,
+    durationMs,
+    message: data?.status || `Paid ${eventId}`,
+  });
+  return data;
+}
+
+/**
  * SSE tracking stream using fetch() + ReadableStream + AbortController.
  * Supports Authorization: Bearer headers (which native EventSource cannot send).
  */
