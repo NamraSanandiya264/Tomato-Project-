@@ -3,6 +3,7 @@ import {
   Bot,
   Loader2,
   MapPin,
+  Radar,
   Radio,
   RotateCcw,
   Send,
@@ -29,14 +30,28 @@ function generateKey() {
 
 export default function CustomerPanel({
   actors,
+  selectedCustomerId,
+  onSelectCustomer,
+  selectedRestaurantId,
+  onSelectRestaurant,
+  onSelectRider,
+  riderOffersMap,
   activeOrder,
   trackingState,
   onOrderChange,
   onLog,
   onError,
 }) {
-  const customer = actors?.customers?.[0] || null;
-  const restaurant = actors?.restaurants?.[0] || null;
+  const customers = actors?.customers || [];
+  const restaurants = actors?.restaurants || [];
+  const riders = actors?.riders || [];
+
+  const customer =
+    customers.find((c) => c.id === selectedCustomerId) || customers[0] || null;
+  const restaurant =
+    restaurants.find((r) => r.id === selectedRestaurantId) ||
+    restaurants[0] ||
+    null;
   const seeded = Boolean(customer && restaurant);
 
   const [itemName, setItemName] = useState('Margherita Pizza');
@@ -62,11 +77,22 @@ export default function CustomerPanel({
     try {
       const payload = {
         restaurant_id: restaurant.id,
-        items: [{ name: itemName.trim() || 'Margherita Pizza', qty: parsedQty, price: parsedPrice }],
+        items: [
+          {
+            name: itemName.trim() || 'Margherita Pizza',
+            qty: parsedQty,
+            price: parsedPrice,
+          },
+        ],
         total: computedTotal,
         delivery_location: { lat: Number(lat), lng: Number(lng) },
       };
-      const order = await createOrder(payload, customer.token, idempotencyKey, onLog);
+      const order = await createOrder(
+        payload,
+        customer.token,
+        idempotencyKey,
+        onLog,
+      );
       setLastKey(idempotencyKey);
       onOrderChange?.(order);
     } catch (err) {
@@ -79,18 +105,36 @@ export default function CustomerPanel({
   const currentStatus = trackingState?.status || activeOrder?.status || null;
   const isCancelled = currentStatus === 'CANCELLED';
   const activeStepIdx = currentStatus ? STEPS.indexOf(currentStatus) : -1;
-  const etaMinutes = trackingState?.eta_minutes ?? activeOrder?.eta_minutes ?? null;
-  const riderId = trackingState?.rider_id || activeOrder?.assigned_rider_id || null;
+  const etaMinutes =
+    trackingState?.eta_minutes ?? activeOrder?.eta_minutes ?? null;
+  const riderId =
+    trackingState?.rider_id || activeOrder?.assigned_rider_id || null;
   const riderLoc = trackingState?.rider_location || null;
+
+  // Find riders currently holding a pending offer for activeOrder.id
+  const offeredRiders =
+    activeOrder?.id && activeOrder?.status === 'READY' && !riderId
+      ? riders
+          .map((r, idx) => ({
+            rider: r,
+            index: idx + 1,
+            hasOffer: (riderOffersMap?.[r.id] || []).some(
+              (o) => o.order_id === activeOrder.id,
+            ),
+          }))
+          .filter((item) => item.hasOffer)
+      : [];
 
   async function handleAskSupport(e) {
     e.preventDefault();
     if (!customer || !activeOrder?.id) return;
+    const owner =
+      customers.find((c) => c.id === activeOrder.customer_id) || customer;
     const text = question.trim() || 'Where is my order and why is it delayed?';
     setAsking(true);
     onError?.(null);
     try {
-      const resp = await askSupport(activeOrder.id, text, customer.token, onLog);
+      const resp = await askSupport(activeOrder.id, text, owner.token, onLog);
       setSupportResp(resp);
     } catch (err) {
       onError?.(`AI support failed (${err.status || 'NET'}): ${err.message}`);
@@ -104,7 +148,9 @@ export default function CustomerPanel({
       <div className="flex items-center justify-between border-b border-slate-800 pb-3">
         <div className="flex items-center gap-2">
           <ShoppingBag className="h-4 w-4 text-sky-400" />
-          <h2 className="text-sm font-semibold text-slate-100">Customer Panel</h2>
+          <h2 className="text-sm font-semibold text-slate-100">
+            Customer Panel
+          </h2>
         </div>
         <span
           className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
@@ -131,6 +177,49 @@ export default function CustomerPanel({
               key: {lastKey}
             </span>
           )}
+        </div>
+
+        {/* Customer & Restaurant Dropdowns */}
+        <div className="grid grid-cols-1 gap-2">
+          <div>
+            <label className="text-[10px] text-slate-500">Customer</label>
+            <select
+              disabled={customers.length === 0}
+              value={customer?.id || ''}
+              onChange={(e) => onSelectCustomer?.(e.target.value)}
+              className="mt-0.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+            >
+              {customers.length === 0 ? (
+                <option value="">Seed actors first</option>
+              ) : (
+                customers.map((c, idx) => (
+                  <option key={c.id} value={c.id}>
+                    Customer {idx + 1} ({c.id})
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+
+          <div>
+            <label className="text-[10px] text-slate-500">Restaurant</label>
+            <select
+              disabled={restaurants.length === 0}
+              value={restaurant?.id || ''}
+              onChange={(e) => onSelectRestaurant?.(e.target.value)}
+              className="mt-0.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+            >
+              {restaurants.length === 0 ? (
+                <option value="">Seed actors first</option>
+              ) : (
+                restaurants.map((r, idx) => (
+                  <option key={r.id} value={r.id}>
+                    Restaurant {idx + 1} ({r.id})
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-2">
@@ -271,6 +360,25 @@ export default function CustomerPanel({
           </div>
         )}
 
+        {offeredRiders.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2">
+            <Radar className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+              Dispatched To:
+            </span>
+            {offeredRiders.map(({ rider, index }) => (
+              <button
+                key={rider.id}
+                type="button"
+                onClick={() => onSelectRider?.(rider.id)}
+                className="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200 ring-1 ring-amber-400/40 transition hover:bg-amber-500/30"
+              >
+                Offer sent to Rider {index} ({rider.id.slice(0, 10)})
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="grid grid-cols-3 gap-2 text-[11px]">
           <div className="rounded-lg bg-slate-900/80 p-2">
             <div className="text-[10px] text-slate-500">ETA</div>
@@ -280,7 +388,10 @@ export default function CustomerPanel({
           </div>
           <div className="rounded-lg bg-slate-900/80 p-2">
             <div className="text-[10px] text-slate-500">Rider</div>
-            <div className="truncate font-mono text-slate-200" title={riderId || ''}>
+            <div
+              className="truncate font-mono text-slate-200"
+              title={riderId || ''}
+            >
               {riderId || '—'}
             </div>
           </div>

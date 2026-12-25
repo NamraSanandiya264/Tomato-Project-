@@ -22,6 +22,10 @@ export default function RiderPanel({
   activeOrder,
   seedCenter,
   riderLocations,
+  riderOffersMap,
+  scanningOffers,
+  onScanAllOffers,
+  onUpdateRiderOffers,
   onUpdateRiderLocation,
   selectedRiderId,
   onSelectRider,
@@ -46,13 +50,14 @@ export default function RiderPanel({
   const [lng, setLng] = useState(selectedLoc.lng);
   const [autoPing, setAutoPing] = useState(false);
   const [pinging, setPinging] = useState(false);
+  const [onlyWithOffers, setOnlyWithOffers] = useState(false);
 
-  const [offers, setOffers] = useState([]);
   const [loadingOffers, setLoadingOffers] = useState(false);
   const [acceptingId, setAcceptingId] = useState(null);
   const [busyStatus, setBusyStatus] = useState(null);
 
-  // Sync lat/lng inputs when switching riders or after re-seeding
+  const offers = (selectedRider && riderOffersMap?.[selectedRider.id]) || [];
+
   useEffect(() => {
     if (!selectedRider) return;
     const loc = riderLocations?.[selectedRider.id];
@@ -61,11 +66,6 @@ export default function RiderPanel({
       setLng(loc.lng);
     }
   }, [selectedRider, riderLocations]);
-
-  // Clear stale offers whenever the seeded rider list changes
-  useEffect(() => {
-    setOffers([]);
-  }, [actors]);
 
   const handleSendPing = useCallback(async () => {
     if (!selectedRider) return;
@@ -115,7 +115,7 @@ export default function RiderPanel({
         selectedRider.token,
         onLog,
       );
-      setOffers(data?.offers || []);
+      onUpdateRiderOffers?.(selectedRider.id, data?.offers || []);
     } catch (err) {
       onError?.(`Fetch offers failed (${err.status || 'NET'}): ${err.message}`);
     } finally {
@@ -134,7 +134,10 @@ export default function RiderPanel({
         selectedRider.token,
         onLog,
       );
-      setOffers((prev) => prev.filter((o) => o.offer_id !== offer.offer_id));
+      onUpdateRiderOffers?.(
+        selectedRider.id,
+        offers.filter((o) => o.offer_id !== offer.offer_id),
+      );
       const orderResp = await getOrder(
         offer.order_id,
         selectedRider.token || customerToken,
@@ -178,6 +181,14 @@ export default function RiderPanel({
   const canPickUp = isAssignedToSelected && activeOrder.status === 'READY';
   const canDeliver = isAssignedToSelected && activeOrder.status === 'PICKED_UP';
 
+  const displayedRiders = riders
+    .map((rider, idx) => ({
+      rider,
+      labelIndex: idx + 1,
+      offerCount: (riderOffersMap?.[rider.id] || []).length,
+    }))
+    .filter((item) => (!onlyWithOffers ? true : item.offerCount > 0));
+
   return (
     <section className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
       <div className="flex items-center justify-between border-b border-slate-800 pb-3">
@@ -192,17 +203,38 @@ export default function RiderPanel({
 
       {/* Rider Switcher */}
       <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
-          Rider Switcher
-        </h3>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+            Rider Switcher
+          </h3>
+          {riders.length > 4 && (
+            <button
+              type="button"
+              onClick={() => setOnlyWithOffers((prev) => !prev)}
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 transition ${
+                onlyWithOffers
+                  ? 'bg-amber-500/20 text-amber-200 ring-amber-400/50'
+                  : 'bg-slate-900 text-slate-400 ring-slate-700 hover:text-slate-200'
+              }`}
+            >
+              Show Only With Offers
+            </button>
+          )}
+        </div>
+
         {riders.length === 0 ? (
           <p className="text-xs text-slate-500">
             Seed demo actors to switch between riders.
           </p>
+        ) : displayedRiders.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            No riders currently have pending offers.
+          </p>
         ) : (
-          <div className="flex max-h-44 flex-wrap gap-2 overflow-y-auto pr-1">
-            {riders.map((rider, idx) => {
+          <div className="flex max-h-48 flex-wrap gap-2 overflow-y-auto pr-1">
+            {displayedRiders.map(({ rider, labelIndex, offerCount }) => {
               const active = rider.id === selectedRider?.id;
+              const hasOffer = offerCount > 0;
               const loc = riderLocations?.[rider.id];
               return (
                 <button
@@ -210,18 +242,26 @@ export default function RiderPanel({
                   type="button"
                   onClick={() => onSelectRider?.(rider.id)}
                   className={`min-w-[46%] flex-1 rounded-lg border px-2.5 py-2 text-left transition ${
-                    active
-                      ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
-                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
+                    hasOffer
+                      ? 'border-amber-400/80 bg-amber-500/15 text-amber-100 ring-1 ring-amber-400/40'
+                      : active
+                        ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                        : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-xs font-semibold">
-                      Rider {idx + 1}
+                      Rider {labelIndex}
                     </span>
-                    <span className="font-mono text-[10px] opacity-75">
-                      cap {rider.capacity}
-                    </span>
+                    {hasOffer ? (
+                      <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-950">
+                        OFFER {offerCount > 1 ? `(${offerCount})` : ''}
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[10px] opacity-75">
+                        cap {rider.capacity}
+                      </span>
+                    )}
                   </div>
                   <div className="truncate font-mono text-[10px] opacity-80">
                     {rider.id.slice(0, 10)}
@@ -304,24 +344,37 @@ export default function RiderPanel({
 
       {/* Pending Offers */}
       <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Radar className="h-3.5 w-3.5 text-amber-400" />
             <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
               Pending Offers
             </h3>
           </div>
-          <button
-            type="button"
-            disabled={!selectedRider || loadingOffers}
-            onClick={handleRefreshOffers}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <RefreshCw
-              className={`h-3 w-3 ${loadingOffers ? 'animate-spin' : ''}`}
-            />
-            Refresh Offers
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={riders.length === 0 || scanningOffers}
+              onClick={() => onScanAllOffers?.()}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Radar
+                className={`h-3 w-3 ${scanningOffers ? 'animate-spin' : ''}`}
+              />
+              Scan All Riders
+            </button>
+            <button
+              type="button"
+              disabled={!selectedRider || loadingOffers}
+              onClick={handleRefreshOffers}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${loadingOffers ? 'animate-spin' : ''}`}
+              />
+              Refresh Offers
+            </button>
+          </div>
         </div>
 
         {offers.length === 0 ? (

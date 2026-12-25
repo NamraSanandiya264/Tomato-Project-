@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import {
   API_BASE_URL,
   checkHealth,
   getOrder,
+  getRiderOffers,
   seedEvalActors,
   sendRiderLocation,
   simulatePaymentWebhook,
@@ -40,6 +41,14 @@ export default function App() {
   const [seedCenter, setSeedCenter] = useState({ lat: 23.0225, lng: 72.5714 });
   const [riderLocations, setRiderLocations] = useState({});
   const [seeding, setSeeding] = useState(false);
+
+  const [selectedCustomerId, setSelectedCustomerId] = useState(null);
+  const [selectedRestaurantId, setSelectedRestaurantId] = useState(null);
+  const [selectedRiderId, setSelectedRiderId] = useState(null);
+
+  const [riderOffersMap, setRiderOffersMap] = useState({});
+  const [scanningOffers, setScanningOffers] = useState(false);
+
   const [activeOrder, setActiveOrder] = useState(null);
   const [trackingState, setTrackingState] = useState({
     status: null,
@@ -48,9 +57,13 @@ export default function App() {
     rider_location: null,
     connected: false,
   });
-  const [selectedRiderId, setSelectedRiderId] = useState(null);
   const [logs, setLogs] = useState([]);
   const [error, setError] = useState(null);
+
+  const actorsRef = useRef(actors);
+  useEffect(() => {
+    actorsRef.current = actors;
+  }, [actors]);
 
   const appendLog = useCallback((entry) => {
     const timestamp = new Date().toLocaleTimeString();
@@ -81,6 +94,56 @@ export default function App() {
     refreshHealth();
   }, [refreshHealth]);
 
+  const scanAllRiderOffers = useCallback(async () => {
+    const riders = actorsRef.current?.riders || [];
+    if (riders.length === 0) {
+      setRiderOffersMap({});
+      return [];
+    }
+    setScanningOffers(true);
+    const startedAt = performance.now();
+    try {
+      const results = await Promise.allSettled(
+        riders.map((r) => getRiderOffers(r.id, r.token)),
+      );
+      const nextMap = {};
+      const withOffers = [];
+      results.forEach((result, idx) => {
+        const rider = riders[idx];
+        if (result.status === 'fulfilled') {
+          const offers = result.value?.offers || [];
+          nextMap[rider.id] = offers;
+          if (offers.length > 0) {
+            withOffers.push({ rider, index: idx + 1, offers });
+          }
+        } else {
+          nextMap[rider.id] = [];
+        }
+      });
+      setRiderOffersMap(nextMap);
+      const durationMs = Math.round(performance.now() - startedAt);
+      const totalOffers = withOffers.reduce((sum, item) => sum + item.offers.length, 0);
+      appendLog({
+        type: 'http',
+        method: 'SCAN',
+        path: `/api/riders/*/offers`,
+        status: 200,
+        durationMs,
+        message: `${totalOffers} offer(s) across ${withOffers.length}/${riders.length} rider(s)`,
+      });
+      return withOffers;
+    } finally {
+      setScanningOffers(false);
+    }
+  }, [appendLog]);
+
+  const updateRiderOffers = useCallback((riderId, offers) => {
+    setRiderOffersMap((prev) => ({
+      ...prev,
+      [riderId]: offers,
+    }));
+  }, []);
+
   const handleSeedActors = useCallback(
     async (config = {}) => {
       setSeeding(true);
@@ -92,6 +155,8 @@ export default function App() {
       try {
         const seeded = await seedEvalActors(config, appendLog);
         const riders = seeded?.riders || [];
+        const restaurants = seeded?.restaurants || [];
+        const customers = seeded?.customers || [];
 
         const nextLocations = {};
         for (const r of riders) {
@@ -103,6 +168,9 @@ export default function App() {
         setSeedCenter({ lat: centerLat, lng: centerLng });
         setActors(seeded);
         setRiderLocations(nextLocations);
+        setRiderOffersMap({});
+        setSelectedCustomerId(customers[0]?.id || null);
+        setSelectedRestaurantId(restaurants[0]?.id || null);
         setSelectedRiderId(riders[0]?.id || null);
         setActiveOrder(null);
         setTrackingState({
@@ -117,9 +185,16 @@ export default function App() {
           await Promise.allSettled(
             riders.map((r) => {
               const loc = nextLocations[r.id];
-              return sendRiderLocation(r.id, loc.lat, loc.lng, r.token, appendLog);
+              return sendRiderLocation(r.id, loc.lat, loc.lng, r.token);
             }),
           );
+          appendLog({
+            type: 'http',
+            method: 'POST',
+            path: '/api/riders/*/location',
+            status: 200,
+            message: `Initialized GPS for ${riders.length} rider(s)`,
+          });
         }
         return true;
       } catch (err) {
@@ -140,7 +215,55 @@ export default function App() {
     }));
   }, []);
 
-  const customerToken = actors?.customers?.[0]?.token || null;
+  // Auto-scan all riders when an order moves to READY and is not yet assigned
+  useEffect(() => {
+    if (
+      !activeOrder?.id ||
+      activeOrder.status !== 'READY' ||
+      activeOrder.assigned_rider_id
+    ) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    let secondTimer = null;
+
+    const firstTimer = setTimeout(async () => {
+      if (cancelled) return;
+      const withOffers = await scanAllRiderOffers();
+      const matched = withOffers.some((item) =>
+        item.offers.some((o) => o.order_id === activeOrder.id),
+      );
+      if (!matched && !cancelled) {
+        secondTimer = setTimeout(() => {
+          if (!cancelled) {
+            scanAllRiderOffers();
+          }
+        }, 2500);
+      }
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(firstTimer);
+      if (secondTimer) clearTimeout(secondTimer);
+    };
+  }, [
+    activeOrder?.id,
+    activeOrder?.status,
+    activeOrder?.assigned_rider_id,
+    scanAllRiderOffers,
+  ]);
+
+  const activeOrderOwner = activeOrder
+    ? actors?.customers?.find((c) => c.id === activeOrder.customer_id)
+    : null;
+  const selectedCustomer =
+    actors?.customers?.find((c) => c.id === selectedCustomerId) ||
+    actors?.customers?.[0] ||
+    null;
+  const customerTokenForOrder =
+    activeOrderOwner?.token || selectedCustomer?.token || null;
   const activeOrderId = activeOrder?.id || null;
 
   const handleSimulatePayment = useCallback(
@@ -148,22 +271,26 @@ export default function App() {
       if (!activeOrder) return;
       setError(null);
       await simulatePaymentWebhook(activeOrder, secret, appendLog);
-      if (customerToken) {
-        const refreshed = await getOrder(activeOrder.id, customerToken, appendLog);
+      if (customerTokenForOrder) {
+        const refreshed = await getOrder(
+          activeOrder.id,
+          customerTokenForOrder,
+          appendLog,
+        );
         setActiveOrder(refreshed);
       }
     },
-    [activeOrder, customerToken, appendLog],
+    [activeOrder, customerTokenForOrder, appendLog],
   );
 
   useEffect(() => {
-    if (!activeOrderId || !customerToken) {
+    if (!activeOrderId || !customerTokenForOrder) {
       setTrackingState((prev) => ({ ...prev, connected: false }));
       return undefined;
     }
 
     const controller = new AbortController();
-    streamOrderTracking(activeOrderId, customerToken, {
+    streamOrderTracking(activeOrderId, customerTokenForOrder, {
       signal: controller.signal,
       onLog: appendLog,
       onOpen: () => {
@@ -208,7 +335,7 @@ export default function App() {
       controller.abort();
       setTrackingState((prev) => ({ ...prev, connected: false }));
     };
-  }, [activeOrderId, customerToken, appendLog]);
+  }, [activeOrderId, customerTokenForOrder, appendLog]);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -242,6 +369,12 @@ export default function App() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           <CustomerPanel
             actors={actors}
+            selectedCustomerId={selectedCustomerId}
+            onSelectCustomer={setSelectedCustomerId}
+            selectedRestaurantId={selectedRestaurantId}
+            onSelectRestaurant={setSelectedRestaurantId}
+            onSelectRider={setSelectedRiderId}
+            riderOffersMap={riderOffersMap}
             activeOrder={activeOrder}
             trackingState={trackingState}
             onOrderChange={setActiveOrder}
@@ -250,6 +383,12 @@ export default function App() {
           />
           <RestaurantPanel
             actors={actors}
+            selectedRestaurantId={selectedRestaurantId}
+            onSelectRestaurant={setSelectedRestaurantId}
+            onSelectRider={setSelectedRiderId}
+            riderOffersMap={riderOffersMap}
+            scanningOffers={scanningOffers}
+            onScanAllOffers={scanAllRiderOffers}
             activeOrder={activeOrder}
             onOrderChange={setActiveOrder}
             onSimulatePayment={handleSimulatePayment}
@@ -261,6 +400,10 @@ export default function App() {
             activeOrder={activeOrder}
             seedCenter={seedCenter}
             riderLocations={riderLocations}
+            riderOffersMap={riderOffersMap}
+            scanningOffers={scanningOffers}
+            onScanAllOffers={scanAllRiderOffers}
+            onUpdateRiderOffers={updateRiderOffers}
             onUpdateRiderLocation={handleUpdateRiderLocation}
             selectedRiderId={selectedRiderId}
             onSelectRider={setSelectedRiderId}
