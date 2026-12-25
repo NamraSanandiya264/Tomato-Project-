@@ -46,6 +46,15 @@ def create_app() -> FastAPI:
     application.include_router(tracking_router, prefix="/api", tags=["Tracking"])
     application.include_router(support_router, prefix="/api", tags=["Support"])
 
+    @application.get("/", include_in_schema=False)
+    async def root() -> dict[str, str]:
+        return {
+            "service": "Tomato Live API",
+            "status": "ok",
+            "docs": "/docs",
+            "health": "/health",
+        }
+
     @application.get("/health", tags=["Health"])
     async def health_check() -> dict[str, str]:
         return {"status": "ok"}
