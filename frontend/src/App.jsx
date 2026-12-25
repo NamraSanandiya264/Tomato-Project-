@@ -5,6 +5,7 @@ import {
   checkHealth,
   getOrder,
   seedEvalActors,
+  sendRiderLocation,
   simulatePaymentWebhook,
   streamOrderTracking,
 } from './api/client.js';
@@ -14,6 +15,21 @@ import RestaurantPanel from './components/RestaurantPanel.jsx';
 import RiderPanel from './components/RiderPanel.jsx';
 import EventLog from './components/EventLog.jsx';
 
+export function randomNearbyLocation(
+  centerLat = 23.0225,
+  centerLng = 72.5714,
+  maxOffsetDeg = 0.025,
+) {
+  const angle = Math.random() * 2 * Math.PI;
+  const radius = Math.sqrt(Math.random()) * maxOffsetDeg;
+  const dLat = Math.sin(angle) * radius;
+  const dLng = Math.cos(angle) * radius;
+  return {
+    lat: Number(Math.max(-90, Math.min(90, centerLat + dLat)).toFixed(6)),
+    lng: Number(Math.max(-180, Math.min(180, centerLng + dLng)).toFixed(6)),
+  };
+}
+
 export default function App() {
   const [health, setHealth] = useState({ status: 'checking', payload: null });
   const [actors, setActors] = useState({
@@ -21,6 +37,8 @@ export default function App() {
     restaurants: [],
     customers: [],
   });
+  const [seedCenter, setSeedCenter] = useState({ lat: 23.0225, lng: 72.5714 });
+  const [riderLocations, setRiderLocations] = useState({});
   const [seeding, setSeeding] = useState(false);
   const [activeOrder, setActiveOrder] = useState(null);
   const [trackingState, setTrackingState] = useState({
@@ -63,27 +81,64 @@ export default function App() {
     refreshHealth();
   }, [refreshHealth]);
 
-  const handleSeedActors = useCallback(async () => {
-    setSeeding(true);
-    setError(null);
-    try {
-      const seeded = await seedEvalActors(appendLog);
-      setActors(seeded);
-      setSelectedRiderId(seeded?.riders?.[0]?.id || null);
-      setActiveOrder(null);
-      setTrackingState({
-        status: null,
-        eta_minutes: null,
-        rider_id: null,
-        rider_location: null,
-        connected: false,
-      });
-    } catch (err) {
-      setError(`Seed actors failed (${err.status || 'NET'}): ${err.message}`);
-    } finally {
-      setSeeding(false);
-    }
-  }, [appendLog]);
+  const handleSeedActors = useCallback(
+    async (config = {}) => {
+      setSeeding(true);
+      setError(null);
+      const centerLat = Number(config.lat ?? 23.0225);
+      const centerLng = Number(config.lng ?? 72.5714);
+      const randomize = config.randomize !== false;
+
+      try {
+        const seeded = await seedEvalActors(config, appendLog);
+        const riders = seeded?.riders || [];
+
+        const nextLocations = {};
+        for (const r of riders) {
+          nextLocations[r.id] = randomize
+            ? randomNearbyLocation(centerLat, centerLng)
+            : { lat: centerLat, lng: centerLng };
+        }
+
+        setSeedCenter({ lat: centerLat, lng: centerLng });
+        setActors(seeded);
+        setRiderLocations(nextLocations);
+        setSelectedRiderId(riders[0]?.id || null);
+        setActiveOrder(null);
+        setTrackingState({
+          status: null,
+          eta_minutes: null,
+          rider_id: null,
+          rider_location: null,
+          connected: false,
+        });
+
+        if (randomize && riders.length > 0) {
+          await Promise.allSettled(
+            riders.map((r) => {
+              const loc = nextLocations[r.id];
+              return sendRiderLocation(r.id, loc.lat, loc.lng, r.token, appendLog);
+            }),
+          );
+        }
+        return true;
+      } catch (err) {
+        setError(`Seed actors failed (${err.status || 'NET'}): ${err.message}`);
+        return false;
+      } finally {
+        setSeeding(false);
+      }
+    },
+    [appendLog],
+  );
+
+  const handleUpdateRiderLocation = useCallback((riderId, lat, lng) => {
+    if (!riderId) return;
+    setRiderLocations((prev) => ({
+      ...prev,
+      [riderId]: { lat: Number(lat), lng: Number(lng) },
+    }));
+  }, []);
 
   const customerToken = actors?.customers?.[0]?.token || null;
   const activeOrderId = activeOrder?.id || null;
@@ -204,6 +259,9 @@ export default function App() {
           <RiderPanel
             actors={actors}
             activeOrder={activeOrder}
+            seedCenter={seedCenter}
+            riderLocations={riderLocations}
+            onUpdateRiderLocation={handleUpdateRiderLocation}
             selectedRiderId={selectedRiderId}
             onSelectRider={setSelectedRiderId}
             onOrderChange={setActiveOrder}

@@ -6,6 +6,7 @@ import {
   PackageCheck,
   Radar,
   RefreshCw,
+  Shuffle,
 } from 'lucide-react';
 import {
   acceptRiderOffer,
@@ -14,10 +15,14 @@ import {
   sendRiderLocation,
   updateOrderStatus,
 } from '../api/client.js';
+import { randomNearbyLocation } from '../App.jsx';
 
 export default function RiderPanel({
   actors,
   activeOrder,
+  seedCenter,
+  riderLocations,
+  onUpdateRiderLocation,
   selectedRiderId,
   onSelectRider,
   onOrderChange,
@@ -29,8 +34,16 @@ export default function RiderPanel({
     riders.find((r) => r.id === selectedRiderId) || riders[0] || null;
   const customerToken = actors?.customers?.[0]?.token || null;
 
-  const [lat, setLat] = useState(23.0225);
-  const [lng, setLng] = useState(72.5714);
+  const fallbackLat = seedCenter?.lat ?? 23.0225;
+  const fallbackLng = seedCenter?.lng ?? 72.5714;
+  const selectedLoc =
+    (selectedRider && riderLocations?.[selectedRider.id]) || {
+      lat: fallbackLat,
+      lng: fallbackLng,
+    };
+
+  const [lat, setLat] = useState(selectedLoc.lat);
+  const [lng, setLng] = useState(selectedLoc.lng);
   const [autoPing, setAutoPing] = useState(false);
   const [pinging, setPinging] = useState(false);
 
@@ -39,23 +52,49 @@ export default function RiderPanel({
   const [acceptingId, setAcceptingId] = useState(null);
   const [busyStatus, setBusyStatus] = useState(null);
 
+  // Sync lat/lng inputs when switching riders or after re-seeding
+  useEffect(() => {
+    if (!selectedRider) return;
+    const loc = riderLocations?.[selectedRider.id];
+    if (loc) {
+      setLat(loc.lat);
+      setLng(loc.lng);
+    }
+  }, [selectedRider, riderLocations]);
+
+  // Clear stale offers whenever the seeded rider list changes
+  useEffect(() => {
+    setOffers([]);
+  }, [actors]);
+
   const handleSendPing = useCallback(async () => {
     if (!selectedRider) return;
+    const nextLat = Number(lat);
+    const nextLng = Number(lng);
     setPinging(true);
     try {
       await sendRiderLocation(
         selectedRider.id,
-        Number(lat),
-        Number(lng),
+        nextLat,
+        nextLng,
         selectedRider.token,
         onLog,
       );
+      onUpdateRiderLocation?.(selectedRider.id, nextLat, nextLng);
     } catch (err) {
       onError?.(`GPS ping failed (${err.status || 'NET'}): ${err.message}`);
     } finally {
       setPinging(false);
     }
-  }, [selectedRider, lat, lng, onLog, onError]);
+  }, [selectedRider, lat, lng, onLog, onError, onUpdateRiderLocation]);
+
+  function handleRandomize() {
+    if (!selectedRider) return;
+    const next = randomNearbyLocation(fallbackLat, fallbackLng);
+    setLat(next.lat);
+    setLng(next.lng);
+    onUpdateRiderLocation?.(selectedRider.id, next.lat, next.lng);
+  }
 
   useEffect(() => {
     if (!autoPing || !selectedRider) return undefined;
@@ -147,7 +186,7 @@ export default function RiderPanel({
           <h2 className="text-sm font-semibold text-slate-100">Rider Panel</h2>
         </div>
         <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
-          {riders.length} RIDERS
+          {riders.length} {riders.length === 1 ? 'RIDER' : 'RIDERS'}
         </span>
       </div>
 
@@ -161,24 +200,37 @@ export default function RiderPanel({
             Seed demo actors to switch between riders.
           </p>
         ) : (
-          <div className="grid grid-cols-2 gap-2">
+          <div className="flex max-h-44 flex-wrap gap-2 overflow-y-auto pr-1">
             {riders.map((rider, idx) => {
               const active = rider.id === selectedRider?.id;
+              const loc = riderLocations?.[rider.id];
               return (
                 <button
                   key={rider.id}
                   type="button"
                   onClick={() => onSelectRider?.(rider.id)}
-                  className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                  className={`min-w-[46%] flex-1 rounded-lg border px-2.5 py-2 text-left transition ${
                     active
                       ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
                       : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
                   }`}
                 >
-                  <div className="text-xs font-semibold">Rider {idx + 1}</div>
-                  <div className="truncate font-mono text-[10px] opacity-80">
-                    {rider.id.slice(0, 10)} · cap {rider.capacity}
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-xs font-semibold">
+                      Rider {idx + 1}
+                    </span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      cap {rider.capacity}
+                    </span>
                   </div>
+                  <div className="truncate font-mono text-[10px] opacity-80">
+                    {rider.id.slice(0, 10)}
+                  </div>
+                  {loc && (
+                    <div className="mt-0.5 truncate font-mono text-[9px] text-sky-300/90">
+                      {Number(loc.lat).toFixed(4)}, {Number(loc.lng).toFixed(4)}
+                    </div>
+                  )}
                 </button>
               );
             })}
@@ -207,8 +259,8 @@ export default function RiderPanel({
           </label>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
-          <div>
+        <div className="flex items-end gap-2">
+          <div className="min-w-0 flex-1">
             <label className="text-[10px] text-slate-500">Lat</label>
             <input
               type="number"
@@ -218,7 +270,7 @@ export default function RiderPanel({
               className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
             />
           </div>
-          <div>
+          <div className="min-w-0 flex-1">
             <label className="text-[10px] text-slate-500">Lng</label>
             <input
               type="number"
@@ -228,6 +280,15 @@ export default function RiderPanel({
               className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
             />
           </div>
+          <button
+            type="button"
+            disabled={!selectedRider}
+            onClick={handleRandomize}
+            title="Jump rider to a new random nearby location"
+            className="inline-flex shrink-0 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 p-2 text-slate-300 transition hover:bg-slate-800 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Shuffle className="h-3.5 w-3.5" />
+          </button>
         </div>
 
         <button

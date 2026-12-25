@@ -99,16 +99,20 @@ export async function checkHealth(onLog) {
   return result.data;
 }
 
-export async function seedEvalActors(onLog) {
+export async function seedEvalActors(config = {}, onLog) {
+  const payload = {
+    riders: Number(config.riders ?? 2),
+    restaurants: Number(config.restaurants ?? 1),
+    customers: Number(config.customers ?? 1),
+    rider_capacity: Number(config.rider_capacity ?? 2),
+    near: {
+      lat: Number(config.lat ?? 23.0225),
+      lng: Number(config.lng ?? 72.5714),
+    },
+  };
   const result = await apiRequest('/api/eval/actors', {
     method: 'POST',
-    body: {
-      riders: 2,
-      restaurants: 1,
-      customers: 1,
-      rider_capacity: 2,
-      near: { lat: 23.0225, lng: 72.5714 },
-    },
+    body: payload,
     onLog,
   });
   return result.data;
