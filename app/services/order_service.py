@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import DISPATCH_QUEUE_KEY, order_track_channel
-from app.core.errors import ConflictError, ForbiddenError, NotFoundError
+from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from app.core.security import UserRole
 from app.models.tables import (
     DispatchOffer,
@@ -77,6 +77,20 @@ async def create_order(
     existing = await _get_order_by_idempotency_key(db, customer_id, idempotency_key)
     if existing is not None:
         return existing, False
+
+    expected_total = sum(
+        (Decimal(str(item.price)) * item.qty for item in payload.items),
+        Decimal("0"),
+    )
+    if expected_total != Decimal(str(payload.total)):
+        raise ValidationError(
+            "Order total does not match the sum of item prices.",
+            code="VALIDATION_ERROR",
+            details={
+                "submitted_total": float(payload.total),
+                "expected_total": float(expected_total),
+            },
+        )
 
     restaurant = await db.get(Restaurant, payload.restaurant_id)
     if restaurant is None:

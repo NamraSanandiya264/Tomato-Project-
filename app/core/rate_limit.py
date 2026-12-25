@@ -1,6 +1,7 @@
 """Lightweight Redis fixed-window rate limiting ASGI middleware."""
 
 import logging
+import re
 import time
 from typing import Any
 
@@ -12,7 +13,22 @@ from app.core.database import get_redis_client
 
 logger = logging.getLogger(__name__)
 
-EXCLUDED_PATHS = {"/docs", "/redoc", "/openapi.json", "/health"}
+EXCLUDED_PATHS = {"/docs", "/redoc", "/openapi.json", "/health", "/api/eval/actors"}
+
+EXEMPT_ROUTE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(r"^/api/riders/[^/]+/location$")),
+    ("GET", re.compile(r"^/api/riders/[^/]+/offers$")),
+    ("POST", re.compile(r"^/api/riders/[^/]+/offers/[^/]+/accept$")),
+)
+
+
+def _is_exempt_request(method: str, path: str) -> bool:
+    if path in EXCLUDED_PATHS:
+        return True
+    for allowed_method, pattern in EXEMPT_ROUTE_PATTERNS:
+        if method == allowed_method and pattern.match(path):
+            return True
+    return False
 
 
 def _extract_client_ip(scope: Scope) -> str:
@@ -50,8 +66,9 @@ class RateLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        method = scope.get("method", "").upper()
         path = scope.get("path", "")
-        if path in EXCLUDED_PATHS:
+        if _is_exempt_request(method, path):
             await self.app(scope, receive, send)
             return
 

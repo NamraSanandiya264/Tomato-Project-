@@ -2,10 +2,9 @@
 
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.core.database import get_db, get_redis
+from app.core.database import get_redis, get_session_factory
 from app.core.security import UserRole, require_role
 from app.schemas.contracts import SupportAskRequest, SupportAskResponse
 from app.services import order_service, support_agent
@@ -24,18 +23,19 @@ async def ask_support(
     current_user: dict[str, str] = Depends(
         require_role(UserRole.CUSTOMER, UserRole.ADMIN)
     ),
-    db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
     settings: Settings = Depends(get_settings),
 ) -> SupportAskResponse:
-    """Verify order ownership/existence and answer using read-only tool calls."""
-    await order_service.get_order(
-        db=db,
-        order_id=payload.order_id,
-        current_user=current_user,
-    )
+    """Verify order ownership/existence in a short DB session and answer via read-only tools."""
+    session_factory = get_session_factory()
+    async with session_factory() as db:
+        await order_service.get_order(
+            db=db,
+            order_id=payload.order_id,
+            current_user=current_user,
+        )
     return await support_agent.answer_support_question(
-        db=db,
+        db=None,
         redis=redis,
         order_id=payload.order_id,
         question=payload.question,

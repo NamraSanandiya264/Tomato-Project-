@@ -159,6 +159,8 @@ class Order(Base):
             name="ck_orders_payment_status",
         ),
         CheckConstraint("total >= 0", name="ck_orders_total_non_negative"),
+        Index("idx_orders_status_assigned_rider", "status", "assigned_rider_id"),
+        Index("idx_orders_assigned_rider", "assigned_rider_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

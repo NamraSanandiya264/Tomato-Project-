@@ -200,3 +200,125 @@ async def test_payment_webhook_signature_and_idempotency() -> None:
             await db.commit()
         await close_redis()
         await close_db()
+
+
+@pytest.mark.asyncio
+async def test_payment_webhook_rejects_mismatched_amount_and_allows_retry() -> None:
+    await close_redis()
+    await close_db()
+    await init_db()
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        ENABLE_EVAL_HOOKS=True,
+        WEBHOOK_SECRET=WEBHOOK_SECRET,
+        WEBHOOK_TOLERANCE_SECONDS=300,
+        RATE_LIMIT_PER_MIN=10000,
+    )
+
+    order_ids: list[str] = []
+    event_ids: list[str] = []
+    user_ids: list[str] = []
+    restaurant_ids: list[str] = []
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            eval_resp = await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": 0,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 12.9716, "lng": 77.5946},
+                },
+            )
+            assert eval_resp.status_code == 201
+            actors = eval_resp.json()
+            rest_id = actors["restaurants"][0]["id"]
+            cust_id = actors["customers"][0]["id"]
+            cust_token = actors["customers"][0]["token"]
+            user_ids.extend([rest_id, cust_id])
+            restaurant_ids.append(rest_id)
+
+            ord_resp = await client.post(
+                "/api/orders",
+                json={
+                    "restaurant_id": rest_id,
+                    "items": [{"name": "Family Combo", "qty": 1, "price": 500}],
+                    "total": 500,
+                    "delivery_location": {"lat": 12.9750, "lng": 77.6000},
+                },
+                headers={
+                    "Authorization": f"Bearer {cust_token}",
+                    "Idempotency-Key": f"wh-amt-{uuid4().hex}",
+                },
+            )
+            assert ord_resp.status_code == 201
+            order_id = ord_resp.json()["id"]
+            order_ids.append(order_id)
+
+            evt_id = f"evt_mismatch_{uuid4().hex[:12]}"
+            event_ids.append(evt_id)
+            now_ts = int(time.time())
+
+            bad_body = json.dumps(
+                {
+                    "id": evt_id,
+                    "type": "payment.succeeded",
+                    "data": {"order_id": order_id, "amount": 1.00},
+                }
+            ).encode("utf-8")
+            bad_resp = await client.post(
+                "/api/payments/webhook",
+                content=bad_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Signature": _sign_body(bad_body, now_ts),
+                },
+            )
+            assert bad_resp.status_code == 400
+            assert bad_resp.json()["error"]["code"] == "VALIDATION_ERROR"
+
+            sf = get_session_factory()
+            async with sf() as db:
+                db_order = await db.get(Order, order_id)
+                assert db_order is not None
+                assert db_order.payment_status == "PENDING"
+                assert await db.get(PaymentEvent, evt_id) is None
+
+            # Legitimate retry with exact order total using same event id must succeed
+            good_body = json.dumps(
+                {
+                    "id": evt_id,
+                    "type": "payment.succeeded",
+                    "data": {"order_id": order_id, "amount": 500.00},
+                }
+            ).encode("utf-8")
+            good_resp = await client.post(
+                "/api/payments/webhook",
+                content=good_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Signature": _sign_body(good_body, now_ts),
+                },
+            )
+            assert good_resp.status_code == 200
+            async with sf() as db:
+                db_order = await db.get(Order, order_id)
+                assert db_order is not None
+                assert db_order.payment_status == "SUCCEEDED"
+    finally:
+        sf = get_session_factory()
+        async with sf() as db:
+            if event_ids:
+                await db.execute(delete(PaymentEvent).where(PaymentEvent.id.in_(event_ids)))
+            if order_ids:
+                await db.execute(delete(OrderStatusHistory).where(OrderStatusHistory.order_id.in_(order_ids)))
+                await db.execute(delete(Order).where(Order.id.in_(order_ids)))
+            if restaurant_ids:
+                await db.execute(delete(Restaurant).where(Restaurant.id.in_(restaurant_ids)))
+            if user_ids:
+                await db.execute(delete(User).where(User.id.in_(user_ids)))
+            await db.commit()
+        await close_redis()
+        await close_db()

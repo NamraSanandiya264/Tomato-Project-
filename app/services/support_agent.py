@@ -1,5 +1,6 @@
 """Gemini read-only tool-calling support agent and deterministic delay classifier."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -10,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
+from app.core.database import get_session_factory
 from app.core.errors import NotFoundError
 from app.models.tables import (
     Order,
@@ -26,6 +28,7 @@ logger = logging.getLogger(__name__)
 RESTAURANT_PREP_DELAY_MINUTES = 15.0
 TRANSIT_DELAY_MINUTES = 25.0
 MAX_TOOL_TURNS = 4
+GEMINI_TIMEOUT_SECONDS = 15.0
 
 SYSTEM_INSTRUCTION = (
     "You are Tomato Live customer support. "
@@ -298,27 +301,35 @@ async def _execute_tool(
     name: str,
     arguments: dict[str, Any],
     expected_order_id: str,
-    db: AsyncSession,
     redis: aioredis.Redis,
+    db: AsyncSession | None = None,
 ) -> dict[str, Any]:
     requested_id = arguments.get("order_id")
     if requested_id is not None and requested_id != expected_order_id:
         return {"error": "Access denied for order_id outside the current request."}
 
-    if name == "get_order_details":
-        return await get_order_details(db, expected_order_id)
-    if name == "get_live_eta":
+    if name not in {"get_order_details", "get_live_eta"}:
+        return {"error": f"Unknown read-only tool '{name}'."}
+
+    if db is not None:
+        if name == "get_order_details":
+            return await get_order_details(db, expected_order_id)
         return await get_live_eta(db, redis, expected_order_id)
-    return {"error": f"Unknown read-only tool '{name}'."}
+
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        if name == "get_order_details":
+            return await get_order_details(session, expected_order_id)
+        return await get_live_eta(session, redis, expected_order_id)
 
 
 async def _run_gemini_tool_loop(
     settings: Settings,
-    db: AsyncSession,
     redis: aioredis.Redis,
     order_id: str,
     question: str,
     sources: dict[str, Any],
+    db: AsyncSession | None = None,
 ) -> str | None:
     """Execute the Google GenAI Interactions tool-calling loop, returning answer text or None."""
     api_key = (settings.GEMINI_API_KEY or "").strip()
@@ -327,69 +338,78 @@ async def _run_gemini_tool_loop(
 
     client = genai.Client(api_key=api_key)
     try:
-        interaction = await client.aio.interactions.create(
-            model=settings.GEMINI_MODEL,
-            input=f"Order ID: {order_id}\nCustomer question: {question}",
-            system_instruction=SYSTEM_INSTRUCTION,
-            tools=TOOL_DECLARATIONS,
-            generation_config={
-                "tool_choice": {
-                    "allowed_tools": {
-                        "mode": "any",
-                        "tools": ["get_order_details", "get_live_eta"],
-                    }
-                }
-            },
-        )
-
-        for _ in range(MAX_TOOL_TURNS):
-            steps = getattr(interaction, "steps", None) or []
-            executed_calls = {
-                step.call_id
-                for step in steps
-                if getattr(step, "type", None) == "function_result"
-            }
-            pending_calls = [
-                step
-                for step in steps
-                if getattr(step, "type", None) == "function_call"
-                and step.id not in executed_calls
-            ]
-
-            if not pending_calls:
-                break
-
-            function_results: list[dict[str, Any]] = []
-            for fc in pending_calls:
-                args = fc.arguments if isinstance(fc.arguments, dict) else {}
-                tool_output = await _execute_tool(
-                    fc.name,
-                    args,
-                    order_id,
-                    db,
-                    redis,
-                )
-                sources[fc.name] = tool_output
-                function_results.append(
-                    {
-                        "type": "function_result",
-                        "name": fc.name,
-                        "call_id": fc.id,
-                        "result": tool_output,
-                    }
-                )
-
+        async def _loop() -> str | None:
             interaction = await client.aio.interactions.create(
                 model=settings.GEMINI_MODEL,
-                previous_interaction_id=interaction.id,
+                input=f"Order ID: {order_id}\nCustomer question: {question}",
                 system_instruction=SYSTEM_INSTRUCTION,
                 tools=TOOL_DECLARATIONS,
-                input=function_results,
+                generation_config={
+                    "tool_choice": {
+                        "allowed_tools": {
+                            "mode": "any",
+                            "tools": ["get_order_details", "get_live_eta"],
+                        }
+                    }
+                },
             )
 
-        output_text = getattr(interaction, "output_text", None)
-        if isinstance(output_text, str) and output_text.strip():
-            return output_text.strip()
+            for _ in range(MAX_TOOL_TURNS):
+                steps = getattr(interaction, "steps", None) or []
+                executed_calls = {
+                    step.call_id
+                    for step in steps
+                    if getattr(step, "type", None) == "function_result"
+                }
+                pending_calls = [
+                    step
+                    for step in steps
+                    if getattr(step, "type", None) == "function_call"
+                    and step.id not in executed_calls
+                ]
+
+                if not pending_calls:
+                    break
+
+                function_results: list[dict[str, Any]] = []
+                for fc in pending_calls:
+                    args = fc.arguments if isinstance(fc.arguments, dict) else {}
+                    tool_output = await _execute_tool(
+                        fc.name,
+                        args,
+                        order_id,
+                        redis,
+                        db=db,
+                    )
+                    sources[fc.name] = tool_output
+                    function_results.append(
+                        {
+                            "type": "function_result",
+                            "name": fc.name,
+                            "call_id": fc.id,
+                            "result": tool_output,
+                        }
+                    )
+
+                interaction = await client.aio.interactions.create(
+                    model=settings.GEMINI_MODEL,
+                    previous_interaction_id=interaction.id,
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    tools=TOOL_DECLARATIONS,
+                    input=function_results,
+                )
+
+            output_text = getattr(interaction, "output_text", None)
+            if isinstance(output_text, str) and output_text.strip():
+                return output_text.strip()
+            return None
+
+        return await asyncio.wait_for(_loop(), timeout=GEMINI_TIMEOUT_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "Gemini support call timed out after %.1fs; using deterministic fallback",
+            GEMINI_TIMEOUT_SECONDS,
+        )
         return None
     except Exception as exc:
         logger.warning("Gemini support call failed; using deterministic fallback: %s", exc)
@@ -402,7 +422,7 @@ async def _run_gemini_tool_loop(
 
 
 async def answer_support_question(
-    db: AsyncSession,
+    db: AsyncSession | None,
     redis: aioredis.Redis,
     order_id: str,
     question: str,
@@ -414,25 +434,44 @@ async def answer_support_question(
 
     answer_text = await _run_gemini_tool_loop(
         settings=cfg,
-        db=db,
         redis=redis,
         order_id=order_id,
         question=question,
         sources=sources,
+        db=db,
     )
 
     # Always ensure authoritative DB/Redis state is present for delay classification & grounding.
     order_details = sources.get("get_order_details")
-    if not isinstance(order_details, dict) or "status" not in order_details:
-        order_details = await get_order_details(db, order_id)
-        sources["get_order_details"] = order_details
-
     live_eta = sources.get("get_live_eta")
-    if live_eta is None and (
-        order_details.get("assigned_rider_id") is not None or answer_text is None
-    ):
-        live_eta = await get_live_eta(db, redis, order_id)
-        sources["get_live_eta"] = live_eta
+
+    needs_order = not isinstance(order_details, dict) or "status" not in order_details
+    needs_eta = live_eta is None and (
+        (isinstance(order_details, dict) and order_details.get("assigned_rider_id") is not None)
+        or answer_text is None
+    )
+
+    if needs_order or needs_eta:
+        if db is not None:
+            if needs_order:
+                order_details = await get_order_details(db, order_id)
+                sources["get_order_details"] = order_details
+            if live_eta is None and (
+                order_details.get("assigned_rider_id") is not None or answer_text is None
+            ):
+                live_eta = await get_live_eta(db, redis, order_id)
+                sources["get_live_eta"] = live_eta
+        else:
+            session_factory = get_session_factory()
+            async with session_factory() as session:
+                if needs_order:
+                    order_details = await get_order_details(session, order_id)
+                    sources["get_order_details"] = order_details
+                if live_eta is None and (
+                    order_details.get("assigned_rider_id") is not None or answer_text is None
+                ):
+                    live_eta = await get_live_eta(session, redis, order_id)
+                    sources["get_live_eta"] = live_eta
 
     delay_classification = classify_delay(order_details)
     if not answer_text:

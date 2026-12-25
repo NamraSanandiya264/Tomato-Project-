@@ -401,3 +401,63 @@ async def test_cancellation_cleanup_and_sse_streaming() -> None:
         await _cleanup_state(order_ids, user_ids, restaurant_ids)
         await close_redis()
         await close_db()
+
+
+@pytest.mark.asyncio
+async def test_create_order_rejects_mismatched_total() -> None:
+    await close_redis()
+    await close_db()
+    await init_db()
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        ENABLE_EVAL_HOOKS=True,
+        RATE_LIMIT_PER_MIN=10000,
+    )
+
+    order_ids: list[str] = []
+    user_ids: list[str] = []
+    restaurant_ids: list[str] = []
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            eval_resp = await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": 0,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 12.9716, "lng": 77.5946},
+                },
+            )
+            assert eval_resp.status_code == 201
+            actors = eval_resp.json()
+            rest_id = actors["restaurants"][0]["id"]
+            cust_id = actors["customers"][0]["id"]
+            cust_token = actors["customers"][0]["token"]
+            restaurant_ids.append(rest_id)
+            user_ids.extend([rest_id, cust_id])
+
+            resp = await client.post(
+                "/api/orders",
+                json={
+                    "restaurant_id": rest_id,
+                    "items": [
+                        {"name": "Burger", "qty": 2, "price": 150},
+                        {"name": "Fries", "qty": 1, "price": 80},
+                    ],
+                    "total": 100,
+                    "delivery_location": {"lat": 12.9750, "lng": 77.6000},
+                },
+                headers={
+                    "Authorization": f"Bearer {cust_token}",
+                    "Idempotency-Key": f"mismatch-total-{uuid4().hex}",
+                },
+            )
+            assert resp.status_code == 400
+            err = resp.json()["error"]
+            assert err["code"] == "VALIDATION_ERROR"
+    finally:
+        await _cleanup_state(order_ids, user_ids, restaurant_ids)
+        await close_redis()
+        await close_db()

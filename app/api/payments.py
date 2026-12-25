@@ -60,6 +60,15 @@ async def payment_webhook(
                 details={"order_id": payload.data.order_id},
             )
 
+        if (
+            payload.type == "payment.succeeded"
+            and Decimal(str(payload.data.amount)) != order.total
+        ):
+            raise ValidationError(
+                "Payment amount does not match order total.",
+                code="VALIDATION_ERROR",
+            )
+
         insert_stmt = (
             pg_insert(PaymentEvent)
             .values(

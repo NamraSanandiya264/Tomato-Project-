@@ -61,6 +61,8 @@ def get_engine() -> AsyncEngine:
         _engine = create_async_engine(
             settings.DATABASE_URL,
             pool_pre_ping=True,
+            pool_size=20,
+            max_overflow=30,
         )
     return _engine
 
@@ -94,7 +96,7 @@ def create_redis_client(url: str | None = None) -> aioredis.Redis:
     return aioredis.from_url(
         resolved_url,
         decode_responses=True,
-        max_connections=100,
+        max_connections=1000,
     )
 
 
@@ -123,6 +125,22 @@ async def init_db() -> None:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_pending_offer_per_order
                 ON dispatch_offers (order_id)
                 WHERE status = 'PENDING'
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                """
+                CREATE INDEX IF NOT EXISTS idx_orders_status_assigned_rider
+                ON orders (status, assigned_rider_id)
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                """
+                CREATE INDEX IF NOT EXISTS idx_orders_assigned_rider
+                ON orders (assigned_rider_id)
                 """
             )
         )

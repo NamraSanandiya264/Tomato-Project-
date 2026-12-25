@@ -651,3 +651,37 @@ async def test_stuck_order_recovery_enqueues_with_dedup() -> None:
         await _cleanup_race_state(order_ids, event_ids, rider_ids, restaurant_ids, user_ids)
         await close_redis()
         await close_db()
+
+
+@pytest.mark.asyncio
+async def test_find_nearest_online_riders_not_crowded_out_by_offline_riders() -> None:
+    await close_redis()
+    await close_db()
+
+    redis = get_redis_client()
+    offline_riders = [f"rid_offline_crowd_{uuid4().hex[:8]}_{i}" for i in range(25)]
+    online_rider = f"rid_online_far_{uuid4().hex[:8]}"
+    all_riders = [*offline_riders, online_rider]
+
+    try:
+        # Place 25 offline riders right at the restaurant (no online heartbeat key)
+        for i, rid in enumerate(offline_riders):
+            await redis.geoadd(
+                RIDERS_LOCATIONS_KEY,
+                [77.5946 + (i * 0.0001), 12.9716 + (i * 0.0001), rid],
+            )
+            await redis.delete(rider_online_key(rid))
+
+        # Place 1 online rider slightly further away (~1.5 km) within default 10 km radius
+        await redis.geoadd(RIDERS_LOCATIONS_KEY, [77.6050, 12.9800, online_rider])
+        await redis.set(rider_online_key(online_rider), "1", ex=60)
+
+        nearest = await find_nearest_online_riders(redis, 12.9716, 77.5946)
+        assert online_rider in nearest
+        for rid in offline_riders:
+            assert rid not in nearest
+    finally:
+        await redis.zrem(RIDERS_LOCATIONS_KEY, *all_riders)
+        await redis.delete(*(rider_online_key(rid) for rid in all_riders))
+        await close_redis()
+        await close_db()

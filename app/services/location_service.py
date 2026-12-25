@@ -141,7 +141,6 @@ async def find_nearest_online_riders(
     lat: float,
     lng: float,
     radius_km: float = 10.0,
-    count: int = 20,
 ) -> list[str]:
     """Return nearest rider IDs within `radius_km` whose 60s online key exists."""
     candidates = await redis.geosearch(
@@ -151,10 +150,8 @@ async def find_nearest_online_riders(
         radius=radius_km,
         unit="km",
         sort="ASC",
-        count=count,
     )
-    online_riders: list[str] = []
-    for rider_id in candidates:
-        if await redis.exists(rider_online_key(rider_id)):
-            online_riders.append(rider_id)
-    return online_riders
+    if not candidates:
+        return []
+    flags = await redis.mget([rider_online_key(r) for r in candidates])
+    return [r for r, online in zip(candidates, flags) if online]

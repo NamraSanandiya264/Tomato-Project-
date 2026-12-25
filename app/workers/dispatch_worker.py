@@ -209,7 +209,6 @@ async def recover_stuck_orders(
           )
           AND o.updated_at <= NOW() - INTERVAL '5 seconds'
         ORDER BY o.updated_at ASC
-        LIMIT 50
         """
     )
 
