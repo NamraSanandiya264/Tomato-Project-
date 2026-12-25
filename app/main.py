@@ -1,9 +1,11 @@
 """FastAPI application entrypoint, /docs, exception handlers, and lifespan."""
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.eval_hooks import router as eval_hooks_router
 from app.api.orders import router as orders_router
@@ -39,6 +41,22 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(application)
     application.add_middleware(RateLimitMiddleware)
+
+    raw_origins = os.environ.get("CORS_ORIGINS", "").strip()
+    allowed_origins = (
+        [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+        if raw_origins
+        else ["*"]
+    )
+    allow_credentials = "*" not in allowed_origins
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=allow_credentials,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["*"],
+    )
     application.include_router(eval_hooks_router, prefix="/api", tags=["Evaluation"])
     application.include_router(orders_router, prefix="/api", tags=["Orders"])
     application.include_router(payments_router, prefix="/api", tags=["Payments"])
