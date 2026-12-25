@@ -96,6 +96,14 @@ async def get_redis() -> aioredis.Redis:
     return get_redis_client()
 
 
+async def init_db() -> None:
+    """Create PostgreSQL tables idempotently on startup if they do not exist."""
+    import app.models.tables  # noqa: F401
+
+    async with get_engine().begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+
 async def close_db() -> None:
     """Dispose the shared SQLAlchemy async engine and clear cached factory."""
     global _engine, _session_factory

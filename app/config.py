@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     DISPATCH_OFFER_TTL_SECONDS: int = 30
     DISPATCH_SEARCH_RADIUS_KM: float = 10.0
 
+    # Rate Limiting (Bonus)
+    RATE_LIMIT_PER_MIN: int = 10000
+
 
 @lru_cache
 def get_settings() -> Settings:

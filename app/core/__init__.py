@@ -11,6 +11,7 @@ from app.core.database import (
     get_redis,
     get_redis_client,
     get_session_factory,
+    init_db,
     order_track_channel,
     order_tried_riders_key,
     rider_online_key,
@@ -25,6 +26,7 @@ from app.core.errors import (
     ValidationError,
     register_exception_handlers,
 )
+from app.core.rate_limit import RateLimitMiddleware
 from app.core.security import (
     UserRole,
     create_access_token,
@@ -43,6 +45,7 @@ __all__ = [
     "NotFoundError",
     "RIDERS_LOCATIONS_KEY",
     "RateLimitError",
+    "RateLimitMiddleware",
     "UnauthorizedError",
     "UserRole",
     "ValidationError",
@@ -56,6 +59,7 @@ __all__ = [
     "get_redis",
     "get_redis_client",
     "get_session_factory",
+    "init_db",
     "order_track_channel",
     "order_tried_riders_key",
     "register_exception_handlers",

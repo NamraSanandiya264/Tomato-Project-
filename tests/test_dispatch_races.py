@@ -1,1 +1,445 @@
 """G1: Integration tests for parallel dispatch and rider capacity race conditions."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete, update
+
+from app.config import Settings, get_settings
+from app.core.database import (
+    DISPATCH_QUEUE_KEY,
+    RIDERS_LOCATIONS_KEY,
+    close_db,
+    close_redis,
+    get_redis_client,
+    get_session_factory,
+    init_db,
+    order_tried_riders_key,
+    rider_online_key,
+)
+from app.main import create_app
+from app.models.tables import (
+    DispatchOffer,
+    OfferStatus,
+    Order,
+    OrderStatusHistory,
+    PaymentEvent,
+    Restaurant,
+    Rider,
+    User,
+)
+from app.services.dispatch_service import (
+    create_offer_for_order,
+    expire_overdue_offers,
+)
+from app.services.location_service import find_nearest_online_riders
+
+WEBHOOK_SECRET = "whsec_aiopen_r2_test"
+
+
+async def _create_ready_order(
+    client: AsyncClient,
+    cust_token: str,
+    rest_id: str,
+    rest_token: str,
+) -> tuple[str, str]:
+    ord_resp = await client.post(
+        "/api/orders",
+        json={
+            "restaurant_id": rest_id,
+            "items": [{"name": "Biryani", "qty": 1, "price": 300}],
+            "total": 300,
+            "delivery_location": {"lat": 12.9760, "lng": 77.5990},
+        },
+        headers={
+            "Authorization": f"Bearer {cust_token}",
+            "Idempotency-Key": f"race-ord-{uuid4().hex}",
+        },
+    )
+    assert ord_resp.status_code == 201
+    order_id = ord_resp.json()["id"]
+
+    evt_id = f"evt_race_{uuid4().hex[:12]}"
+    raw_body = json.dumps(
+        {
+            "id": evt_id,
+            "type": "payment.succeeded",
+            "data": {"order_id": order_id, "amount": 300},
+        }
+    ).encode("utf-8")
+    ts = int(time.time())
+    sig = hmac.new(
+        WEBHOOK_SECRET.encode("utf-8"),
+        f"{ts}.".encode("utf-8") + raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    wh_resp = await client.post(
+        "/api/payments/webhook",
+        content=raw_body,
+        headers={"Content-Type": "application/json", "X-Signature": f"t={ts},v1={sig}"},
+    )
+    assert wh_resp.status_code == 200
+
+    assert (
+        await client.post(
+            f"/api/orders/{order_id}/status",
+            json={"status": "ACCEPTED"},
+            headers={"Authorization": f"Bearer {rest_token}"},
+        )
+    ).status_code == 200
+
+    # Move to READY directly in DB so an externally running dispatch_worker
+    # does not consume the test order from dispatch:queue before assertions run.
+    sf = get_session_factory()
+    async with sf() as db:
+        await db.execute(
+            update(Order)
+            .where(Order.id == order_id)
+            .values(status="READY")
+        )
+        await db.commit()
+
+    return order_id, evt_id
+
+
+async def _cleanup_race_state(
+    order_ids: list[str],
+    event_ids: list[str],
+    rider_ids: list[str],
+    restaurant_ids: list[str],
+    user_ids: list[str],
+) -> None:
+    sf = get_session_factory()
+    redis = get_redis_client()
+    async with sf() as db:
+        if event_ids:
+            await db.execute(delete(PaymentEvent).where(PaymentEvent.id.in_(event_ids)))
+        if order_ids:
+            await db.execute(delete(DispatchOffer).where(DispatchOffer.order_id.in_(order_ids)))
+            await db.execute(delete(OrderStatusHistory).where(OrderStatusHistory.order_id.in_(order_ids)))
+            await db.execute(delete(Order).where(Order.id.in_(order_ids)))
+        if rider_ids:
+            await db.execute(delete(Rider).where(Rider.id.in_(rider_ids)))
+        if restaurant_ids:
+            await db.execute(delete(Restaurant).where(Restaurant.id.in_(restaurant_ids)))
+        if user_ids:
+            await db.execute(delete(User).where(User.id.in_(user_ids)))
+        await db.commit()
+
+    if rider_ids:
+        await redis.zrem(RIDERS_LOCATIONS_KEY, *rider_ids)
+        await redis.delete(*(rider_online_key(rid) for rid in rider_ids))
+    if order_ids:
+        await redis.delete(*(order_tried_riders_key(oid) for oid in order_ids))
+        for oid in order_ids:
+            await redis.lrem(DISPATCH_QUEUE_KEY, 0, oid)
+
+
+@pytest.mark.asyncio
+async def test_zero_double_assignment_under_concurrent_accepts() -> None:
+    await close_redis()
+    await close_db()
+    await init_db()
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        ENABLE_EVAL_HOOKS=True,
+        WEBHOOK_SECRET=WEBHOOK_SECRET,
+        RATE_LIMIT_PER_MIN=10000,
+    )
+
+    order_ids: list[str] = []
+    event_ids: list[str] = []
+    rider_ids: list[str] = []
+    restaurant_ids: list[str] = []
+    user_ids: list[str] = []
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            eval_resp = await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": 5,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 12.9716, "lng": 77.5946},
+                    "rider_capacity": 2,
+                },
+            )
+            assert eval_resp.status_code == 201
+            actors = eval_resp.json()
+            riders = actors["riders"]
+            rider_ids.extend(r["id"] for r in riders)
+            rest_id = actors["restaurants"][0]["id"]
+            rest_token = actors["restaurants"][0]["token"]
+            cust_id = actors["customers"][0]["id"]
+            cust_token = actors["customers"][0]["token"]
+            restaurant_ids.append(rest_id)
+            user_ids.extend([*rider_ids, rest_id, cust_id])
+
+            order_id, evt_id = await _create_ready_order(client, cust_token, rest_id, rest_token)
+            order_ids.append(order_id)
+            event_ids.append(evt_id)
+
+            # Create 5 simultaneous PENDING offers for the same order across 5 riders
+            sf = get_session_factory()
+            offer_ids: list[str] = []
+            async with sf() as db:
+                expires = datetime.now(UTC) + timedelta(seconds=30)
+                for r in riders:
+                    off_id = f"off_race_{uuid4().hex[:12]}"
+                    offer_ids.append(off_id)
+                    db.add(
+                        DispatchOffer(
+                            id=off_id,
+                            order_id=order_id,
+                            rider_id=r["id"],
+                            status=OfferStatus.PENDING.value,
+                            expires_at=expires,
+                        )
+                    )
+                await db.commit()
+
+            # Fire all 5 acceptances concurrently
+            responses = await asyncio.gather(
+                *(
+                    client.post(
+                        f"/api/riders/{r['id']}/offers/{off_id}/accept",
+                        headers={"Authorization": f"Bearer {r['token']}"},
+                    )
+                    for r, off_id in zip(riders, offer_ids, strict=True)
+                )
+            )
+
+            statuses = [resp.status_code for resp in responses]
+            assert statuses.count(200) == 1, statuses
+            assert statuses.count(409) == 4, statuses
+
+            winner_resp = next(resp for resp in responses if resp.status_code == 200)
+            winner_rider_id = winner_resp.json()["rider_id"]
+
+            async with sf() as db:
+                db_order = await db.get(Order, order_id)
+                assert db_order is not None
+                assert db_order.assigned_rider_id == winner_rider_id
+
+                winner_rider = await db.get(Rider, winner_rider_id)
+                assert winner_rider is not None
+                assert winner_rider.active_order_count == 1
+    finally:
+        await _cleanup_race_state(order_ids, event_ids, rider_ids, restaurant_ids, user_ids)
+        await close_redis()
+        await close_db()
+
+
+@pytest.mark.asyncio
+async def test_strict_rider_capacity_enforcement_under_concurrent_accepts() -> None:
+    await close_redis()
+    await close_db()
+    await init_db()
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        ENABLE_EVAL_HOOKS=True,
+        WEBHOOK_SECRET=WEBHOOK_SECRET,
+        RATE_LIMIT_PER_MIN=10000,
+    )
+
+    order_ids: list[str] = []
+    event_ids: list[str] = []
+    rider_ids: list[str] = []
+    restaurant_ids: list[str] = []
+    user_ids: list[str] = []
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            eval_resp = await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": 1,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 12.9716, "lng": 77.5946},
+                    "rider_capacity": 2,
+                },
+            )
+            assert eval_resp.status_code == 201
+            actors = eval_resp.json()
+            rider_id = actors["riders"][0]["id"]
+            rider_token = actors["riders"][0]["token"]
+            rest_id = actors["restaurants"][0]["id"]
+            rest_token = actors["restaurants"][0]["token"]
+            cust_id = actors["customers"][0]["id"]
+            cust_token = actors["customers"][0]["token"]
+            rider_ids.append(rider_id)
+            restaurant_ids.append(rest_id)
+            user_ids.extend([rider_id, rest_id, cust_id])
+
+            for _ in range(3):
+                oid, eid = await _create_ready_order(client, cust_token, rest_id, rest_token)
+                order_ids.append(oid)
+                event_ids.append(eid)
+
+            sf = get_session_factory()
+            offer_ids: list[str] = []
+            async with sf() as db:
+                expires = datetime.now(UTC) + timedelta(seconds=30)
+                for oid in order_ids:
+                    off_id = f"off_cap_{uuid4().hex[:12]}"
+                    offer_ids.append(off_id)
+                    db.add(
+                        DispatchOffer(
+                            id=off_id,
+                            order_id=oid,
+                            rider_id=rider_id,
+                            status=OfferStatus.PENDING.value,
+                            expires_at=expires,
+                        )
+                    )
+                await db.commit()
+
+            responses = await asyncio.gather(
+                *(
+                    client.post(
+                        f"/api/riders/{rider_id}/offers/{off_id}/accept",
+                        headers={"Authorization": f"Bearer {rider_token}"},
+                    )
+                    for off_id in offer_ids
+                )
+            )
+
+            statuses = [resp.status_code for resp in responses]
+            assert statuses.count(200) == 2, statuses
+            assert statuses.count(409) == 1, statuses
+            rejected = next(resp for resp in responses if resp.status_code == 409)
+            assert rejected.json()["error"]["code"] == "RIDER_CAPACITY_EXCEEDED"
+
+            async with sf() as db:
+                db_rider = await db.get(Rider, rider_id)
+                assert db_rider is not None
+                assert db_rider.active_order_count == 2
+    finally:
+        await _cleanup_race_state(order_ids, event_ids, rider_ids, restaurant_ids, user_ids)
+        await close_redis()
+        await close_db()
+
+
+@pytest.mark.asyncio
+async def test_offline_detection_and_offer_timeout_fallback() -> None:
+    await close_redis()
+    await close_db()
+    await init_db()
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        ENABLE_EVAL_HOOKS=True,
+        WEBHOOK_SECRET=WEBHOOK_SECRET,
+        RATE_LIMIT_PER_MIN=10000,
+    )
+
+    order_ids: list[str] = []
+    event_ids: list[str] = []
+    rider_ids: list[str] = []
+    restaurant_ids: list[str] = []
+    user_ids: list[str] = []
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            eval_resp = await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": 2,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 12.9716, "lng": 77.5946},
+                    "rider_capacity": 2,
+                },
+            )
+            assert eval_resp.status_code == 201
+            actors = eval_resp.json()
+            rid_offline = actors["riders"][0]["id"]
+            rid_online = actors["riders"][1]["id"]
+            rid_online_tok = actors["riders"][1]["token"]
+            rest_id = actors["restaurants"][0]["id"]
+            rest_token = actors["restaurants"][0]["token"]
+            cust_id = actors["customers"][0]["id"]
+            cust_token = actors["customers"][0]["token"]
+            rider_ids.extend([rid_offline, rid_online])
+            restaurant_ids.append(rest_id)
+            user_ids.extend([rid_offline, rid_online, rest_id, cust_id])
+
+            redis = get_redis_client()
+            # Place rid_offline in GEO right at restaurant WITHOUT a heartbeat key
+            await redis.geoadd(RIDERS_LOCATIONS_KEY, [77.5946, 12.9716, rid_offline])
+            await redis.delete(rider_online_key(rid_offline))
+
+            # Place rid_online via location endpoint (sets GEO + 60s heartbeat)
+            assert (
+                await client.post(
+                    f"/api/riders/{rid_online}/location",
+                    json={"lat": 12.9720, "lng": 77.5950},
+                    headers={"Authorization": f"Bearer {rid_online_tok}"},
+                )
+            ).status_code == 200
+
+            nearest = await find_nearest_online_riders(redis, 12.9716, 77.5946)
+            assert rid_offline not in nearest
+            assert rid_online in nearest
+
+            order_id, evt_id = await _create_ready_order(client, cust_token, rest_id, rest_token)
+            order_ids.append(order_id)
+            event_ids.append(evt_id)
+
+            # Dispatch creates offer for rid_online (skipping rid_offline)
+            sf = get_session_factory()
+            async with sf() as db:
+                offer = await create_offer_for_order(db, redis, order_id)
+                assert offer is not None
+                assert offer.rider_id == rid_online
+
+                # Simulate 30s timeout expiration
+                await db.execute(
+                    update(DispatchOffer)
+                    .where(DispatchOffer.id == offer.id)
+                    .values(expires_at=datetime.now(UTC) - timedelta(seconds=5))
+                )
+                await db.commit()
+
+            class _RedisSpy:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.pushed: list[tuple[str, str]] = []
+
+                async def rpush(self, key: str, value: str):
+                    self.pushed.append((key, value))
+                    return await self._inner.rpush(key, value)
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+            spy_redis = _RedisSpy(redis)
+            async with sf() as db:
+                expired_count = await expire_overdue_offers(db, spy_redis)
+                assert expired_count >= 1
+
+                expired_offer = await db.get(DispatchOffer, offer.id)
+                assert expired_offer is not None
+                assert expired_offer.status == OfferStatus.EXPIRED.value
+
+            assert (DISPATCH_QUEUE_KEY, order_id) in spy_redis.pushed
+
+            # Now rid_online is in tried_riders; re-running dispatch won't re-offer rid_online
+            async with sf() as db:
+                second_offer = await create_offer_for_order(db, redis, order_id)
+                assert second_offer is None
+    finally:
+        await _cleanup_race_state(order_ids, event_ids, rider_ids, restaurant_ids, user_ids)
+        await close_redis()
+        await close_db()

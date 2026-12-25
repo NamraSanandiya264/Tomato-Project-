@@ -15,6 +15,7 @@ from app.core.database import (
     close_redis,
     get_redis_client,
     get_session_factory,
+    init_db,
 )
 from app.models.tables import DispatchOffer, OfferStatus, Order, OrderStatus
 from app.services.dispatch_service import (
@@ -224,6 +225,7 @@ async def run_worker() -> None:
 
     logger.info("Starting Tomato Live dispatch worker")
     try:
+        await init_db()
         recovered = await recover_unassigned_ready_orders()
         if recovered > 0:
             logger.info("Recovered %d unassigned READY order(s) into dispatch queue", recovered)
