@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -183,3 +183,62 @@ class SupportAskResponse(BaseModel):
     answer: str
     delay_classification: DelayClassification
     sources: dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# Multi-User Auth & Discovery (additive)
+# ---------------------------------------------------------------------------
+
+
+class RegisterRequest(BaseModel):
+    """Request body for POST /api/auth/register."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=6, max_length=128)
+    role: Literal["customer", "rider", "restaurant"]
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    capacity: int = Field(default=2, ge=1, le=20)
+
+
+class LoginRequest(BaseModel):
+    """Request body for POST /api/auth/login."""
+
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class UserProfile(BaseModel):
+    """Public profile returned for authenticated users."""
+
+    id: str
+    name: str | None = None
+    email: str | None = None
+    role: str
+    capacity: int | None = None
+    active_order_count: int | None = None
+    lat: float | None = None
+    lng: float | None = None
+
+
+class AuthResponse(BaseModel):
+    """Response payload for /api/auth/register and /api/auth/login."""
+
+    token: str
+    user: UserProfile
+
+
+class RestaurantSummary(BaseModel):
+    """Public restaurant summary returned by GET /api/restaurants."""
+
+    id: str
+    name: str
+    lat: float
+    lng: float
+
+
+class CheckoutPaymentRequest(BaseModel):
+    """Request body for customer mock checkout POST /api/payments/checkout."""
+
+    order_id: str = Field(..., min_length=1, max_length=64)

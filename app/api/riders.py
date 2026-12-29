@@ -2,13 +2,16 @@
 
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, get_redis
 from app.core.errors import ForbiddenError
 from app.core.security import UserRole, require_role
+from app.models.tables import Order
 from app.schemas.contracts import (
     AcceptOfferResponse,
+    OrderResponse,
     RiderLocationRequest,
     RiderOffersResponse,
     RiderOfferSummary,
@@ -101,3 +104,29 @@ async def accept_rider_offer_endpoint(
         offer_id=offer_id,
     )
     return AcceptOfferResponse(**accepted)
+
+
+@router.get(
+    "/riders/{rider_id}/orders",
+    response_model=list[OrderResponse],
+    status_code=status.HTTP_200_OK,
+    summary="List orders assigned to a rider",
+)
+async def list_rider_orders_endpoint(
+    rider_id: str,
+    current_user: dict[str, str] = Depends(
+        require_role(UserRole.RIDER, UserRole.ADMIN)
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> list[OrderResponse]:
+    """Return active and completed orders assigned to `rider_id`."""
+    _ensure_rider_access(rider_id, current_user)
+    orders = (
+        await db.execute(
+            select(Order)
+            .where(Order.assigned_rider_id == rider_id)
+            .order_by(Order.updated_at.desc())
+            .limit(100)
+        )
+    ).scalars().all()
+    return [OrderResponse.model_validate(o) for o in orders]

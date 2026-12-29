@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import secrets
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,37 @@ class UserRole(str, Enum):
 
 
 _bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def hash_password(password: str) -> str:
+    """Hash a plaintext password using stdlib scrypt with a random 16-byte salt."""
+    salt = secrets.token_hex(16)
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt.encode("utf-8"),
+        n=16384,
+        r=8,
+        p=1,
+    ).hex()
+    return f"scrypt${salt}${derived}"
+
+
+def verify_password(password: str, stored_hash: str | None) -> bool:
+    """Verify a plaintext password against a stored `scrypt$<salt>$<hex>` hash."""
+    if not stored_hash or not password:
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    _, salt, expected_hex = parts
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt.encode("utf-8"),
+        n=16384,
+        r=8,
+        p=1,
+    ).hex()
+    return hmac.compare_digest(derived, expected_hex)
 
 
 def create_access_token(

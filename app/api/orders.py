@@ -1,8 +1,9 @@
 """Order API routes: POST /api/orders, GET /api/orders/{order_id}, POST /api/orders/{order_id}/status."""
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, get_redis
@@ -57,6 +58,39 @@ async def create_order_endpoint(
     return JSONResponse(
         status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         content=_serialize_order(order),
+    )
+
+
+@router.get(
+    "/orders",
+    response_model=list[OrderResponse],
+    status_code=status.HTTP_200_OK,
+    summary="List orders scoped to the authenticated actor",
+)
+async def list_orders_endpoint(
+    order_status: str | None = Query(default=None, alias="status"),
+    current_user: dict[str, str] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    """Return customer's orders, restaurant's incoming orders, rider's assigned orders, or all for admin."""
+    stmt = select(Order)
+    role = current_user["role"]
+    user_id = current_user["id"]
+    if role == UserRole.CUSTOMER.value:
+        stmt = stmt.where(Order.customer_id == user_id)
+    elif role == UserRole.RESTAURANT.value:
+        stmt = stmt.where(Order.restaurant_id == user_id)
+    elif role == UserRole.RIDER.value:
+        stmt = stmt.where(Order.assigned_rider_id == user_id)
+
+    if order_status:
+        stmt = stmt.where(Order.status == order_status.strip().upper())
+
+    stmt = stmt.order_by(Order.created_at.desc()).limit(100)
+    orders = (await db.execute(stmt)).scalars().all()
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content=[_serialize_order(o) for o in orders],
     )
 
 

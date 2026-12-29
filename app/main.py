@@ -7,9 +7,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.auth import router as auth_router
 from app.api.eval_hooks import router as eval_hooks_router
 from app.api.orders import router as orders_router
 from app.api.payments import router as payments_router
+from app.api.restaurants import router as restaurants_router
 from app.api.riders import router as riders_router
 from app.api.support import router as support_router
 from app.api.tracking import router as tracking_router
@@ -57,6 +59,8 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["*"],
     )
+    application.include_router(auth_router, prefix="/api", tags=["Auth"])
+    application.include_router(restaurants_router, prefix="/api", tags=["Restaurants"])
     application.include_router(eval_hooks_router, prefix="/api", tags=["Evaluation"])
     application.include_router(orders_router, prefix="/api", tags=["Orders"])
     application.include_router(payments_router, prefix="/api", tags=["Payments"])

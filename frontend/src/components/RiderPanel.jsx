@@ -15,7 +15,7 @@ import {
   sendRiderLocation,
   updateOrderStatus,
 } from '../api/client.js';
-import { randomNearbyLocation } from '../App.jsx';
+import { randomNearbyLocation } from '../utils/location.js';
 
 export default function RiderPanel({
   actors,

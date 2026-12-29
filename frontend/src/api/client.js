@@ -318,6 +318,74 @@ export async function simulatePaymentWebhook(order, webhookSecret, onLog) {
   return data;
 }
 
+// ---------------------------------------------------------------------------
+// Multi-User Auth & Discovery Endpoints
+// ---------------------------------------------------------------------------
+
+export async function registerUser(payload, onLog) {
+  const result = await apiRequest('/api/auth/register', {
+    method: 'POST',
+    body: payload,
+    onLog,
+  });
+  return result.data;
+}
+
+export async function loginUser(email, password, onLog) {
+  const result = await apiRequest('/api/auth/login', {
+    method: 'POST',
+    body: { email, password },
+    onLog,
+  });
+  return result.data;
+}
+
+export async function fetchMe(token, onLog) {
+  const result = await apiRequest('/api/auth/me', {
+    method: 'GET',
+    token,
+    onLog,
+  });
+  return result.data;
+}
+
+export async function fetchRestaurants(onLog) {
+  const result = await apiRequest('/api/restaurants', {
+    method: 'GET',
+    onLog,
+  });
+  return result.data;
+}
+
+export async function fetchOrders(token, status = null, onLog) {
+  const query = status ? `?status=${encodeURIComponent(status)}` : '';
+  const result = await apiRequest(`/api/orders${query}`, {
+    method: 'GET',
+    token,
+    onLog,
+  });
+  return result.data;
+}
+
+export async function fetchRiderOrders(riderId, token, onLog) {
+  const result = await apiRequest(`/api/riders/${riderId}/orders`, {
+    method: 'GET',
+    token,
+    onLog,
+  });
+  return result.data;
+}
+
+export async function checkoutPayment(orderId, token, onLog) {
+  const result = await apiRequest('/api/payments/checkout', {
+    method: 'POST',
+    body: { order_id: orderId },
+    token,
+    onLog,
+  });
+  return result.data;
+}
+
 /**
  * SSE tracking stream using fetch() + ReadableStream + AbortController.
  * Supports Authorization: Bearer headers (which native EventSource cannot send).
