@@ -5,11 +5,11 @@ import {
   CheckCircle2,
   Loader2,
   LogOut,
+  MapPin,
   Navigation,
   Power,
   Radar,
   RefreshCw,
-  Shuffle,
   Terminal,
 } from 'lucide-react';
 import {
@@ -20,16 +20,17 @@ import {
   updateOrderStatus,
 } from '../../api/client.js';
 import { useAuth } from '../../context/AuthContext.jsx';
-import { formatCurrency, randomNearbyLocation } from '../../utils/location.js';
+import { formatCurrency } from '../../utils/location.js';
 
 export default function RiderDashboardPage() {
   const { user, token, logout, refreshProfile } = useAuth();
   const navigate = useNavigate();
 
   const [online, setOnline] = useState(false);
-  const [lat, setLat] = useState(23.0225);
-  const [lng, setLng] = useState(72.5714);
+  const [location, setLocation] = useState(null);
+  const [locating, setLocating] = useState(false);
   const [pinging, setPinging] = useState(false);
+  const [lastPingAt, setLastPingAt] = useState(null);
 
   const [offers, setOffers] = useState([]);
   const [orders, setOrders] = useState([]);
@@ -37,25 +38,44 @@ export default function RiderDashboardPage() {
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState(null);
 
-  const sendPing = useCallback(
-    async (targetLat = lat, targetLng = lng) => {
-      if (!user?.id || !token) return;
-      setPinging(true);
-      try {
-        await sendRiderLocation(
-          user.id,
-          Number(targetLat),
-          Number(targetLng),
-          token,
+  const fetchBrowserLocationAndPing = useCallback(async () => {
+    if (!user?.id || !token) return;
+    if (!navigator.geolocation) {
+      setError('Geolocation is not supported by your browser.');
+      return;
+    }
+
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const next = {
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
+        };
+        setLocation(next);
+        setLocating(false);
+        setPinging(true);
+        try {
+          await sendRiderLocation(user.id, next.lat, next.lng, token);
+          setLastPingAt(new Date().toLocaleTimeString());
+          setError(null);
+        } catch (err) {
+          setError(err?.message || 'GPS ping failed.');
+        } finally {
+          setPinging(false);
+        }
+      },
+      (err) => {
+        setLocating(false);
+        setError(
+          err.code === err.PERMISSION_DENIED
+            ? 'Location permission denied. Please allow location access in your browser.'
+            : 'Unable to fetch your live location. Please try again.',
         );
-      } catch (err) {
-        setError(err?.message || 'GPS ping failed.');
-      } finally {
-        setPinging(false);
-      }
-    },
-    [user?.id, token, lat, lng],
-  );
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 },
+    );
+  }, [user?.id, token]);
 
   const loadOffers = useCallback(async () => {
     if (!user?.id || !token) return;
@@ -82,18 +102,18 @@ export default function RiderDashboardPage() {
     loadOffers();
   }, [loadOrders, loadOffers]);
 
-  // 5s GPS heartbeat + 3s offer poll when online
+  // 5s live GPS heartbeat + 3s offer poll when online
   useEffect(() => {
     if (!online) return undefined;
-    sendPing();
+    fetchBrowserLocationAndPing();
     loadOffers();
-    const pingTimer = setInterval(() => sendPing(), 5000);
+    const pingTimer = setInterval(() => fetchBrowserLocationAndPing(), 5000);
     const offerTimer = setInterval(() => loadOffers(), 3000);
     return () => {
       clearInterval(pingTimer);
       clearInterval(offerTimer);
     };
-  }, [online, sendPing, loadOffers]);
+  }, [online, fetchBrowserLocationAndPing, loadOffers]);
 
   async function handleAccept(offer) {
     setBusyId(offer.offer_id);
@@ -121,13 +141,6 @@ export default function RiderDashboardPage() {
     } finally {
       setBusyId(null);
     }
-  }
-
-  function handleRandomize() {
-    const next = randomNearbyLocation(23.0225, 72.5714, 0.02);
-    setLat(next.lat);
-    setLng(next.lng);
-    if (online) sendPing(next.lat, next.lng);
   }
 
   const activeOrders = orders.filter(
@@ -196,7 +209,7 @@ export default function RiderDashboardPage() {
           </div>
         )}
 
-        {/* GPS Controls */}
+        {/* Live Geolocation Heartbeat */}
         <section className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-slate-400">
@@ -214,42 +227,41 @@ export default function RiderDashboardPage() {
             </span>
           </div>
 
-          <div className="mt-3 flex flex-wrap items-end gap-2">
-            <div className="min-w-[120px] flex-1">
-              <label className="text-[10px] text-slate-500">Latitude</label>
-              <input
-                type="number"
-                step="0.0001"
-                value={lat}
-                onChange={(e) => setLat(e.target.value)}
-                className="mt-0.5 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs focus:border-sky-500 focus:outline-none"
-              />
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/70 px-4 py-3">
+            <div className="flex items-center gap-2.5">
+              <MapPin className="h-4 w-4 shrink-0 text-emerald-400" />
+              {location ? (
+                <div>
+                  <div className="font-mono text-xs font-semibold text-slate-100">
+                    {location.lat}, {location.lng}
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    {lastPingAt ? `Last ping sent at ${lastPingAt}` : 'Location captured'}
+                  </div>
+                </div>
+              ) : (
+                <span className="text-xs text-slate-400">
+                  No live location shared yet.
+                </span>
+              )}
             </div>
-            <div className="min-w-[120px] flex-1">
-              <label className="text-[10px] text-slate-500">Longitude</label>
-              <input
-                type="number"
-                step="0.0001"
-                value={lng}
-                onChange={(e) => setLng(e.target.value)}
-                className="mt-0.5 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs focus:border-sky-500 focus:outline-none"
-              />
-            </div>
+
             <button
               type="button"
-              onClick={handleRandomize}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold hover:bg-slate-700"
+              disabled={locating || pinging}
+              onClick={fetchBrowserLocationAndPing}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-sky-500 disabled:opacity-60"
             >
-              <Shuffle className="h-3.5 w-3.5" /> Move
-            </button>
-            <button
-              type="button"
-              disabled={pinging}
-              onClick={() => sendPing()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-50"
-            >
-              {pinging && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              Ping GPS
+              {locating || pinging ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <MapPin className="h-3.5 w-3.5" />
+              )}
+              {locating
+                ? 'Locating...'
+                : pinging
+                  ? 'Pinging...'
+                  : 'Share Live Location'}
             </button>
           </div>
         </section>

@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { CreditCard, Loader2, MapPin, ShoppingBag } from 'lucide-react';
+import {
+  CheckCircle2,
+  CreditCard,
+  Loader2,
+  MapPin,
+  ShoppingBag,
+} from 'lucide-react';
 import { checkoutPayment, createOrder } from '../../api/client.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useCart } from '../../context/CartContext.jsx';
@@ -12,14 +18,46 @@ export default function CheckoutPage() {
   const { restaurant, items, total, clearCart } = useCart();
   const navigate = useNavigate();
 
-  const [lat, setLat] = useState(23.03);
-  const [lng, setLng] = useState(72.58);
+  const [location, setLocation] = useState(null);
+  const [locating, setLocating] = useState(false);
+  const [locationError, setLocationError] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
+
+  function handleShareLocation() {
+    if (!navigator.geolocation) {
+      setLocationError('Geolocation is not supported by your browser.');
+      return;
+    }
+    setLocating(true);
+    setLocationError(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocation({
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
+        });
+        setLocating(false);
+      },
+      (err) => {
+        setLocationError(
+          err.code === err.PERMISSION_DENIED
+            ? 'Location permission denied. Please allow location access in your browser.'
+            : 'Unable to fetch your live location. Please try again.',
+        );
+        setLocating(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+    );
+  }
 
   async function handlePlaceAndPay(e) {
     e.preventDefault();
     if (!restaurant || items.length === 0) return;
+    if (!location) {
+      setError('Please share your live delivery location before placing the order.');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -33,7 +71,7 @@ export default function CheckoutPage() {
           restaurant_id: restaurant.id,
           items: items.map(({ name, qty, price }) => ({ name, qty, price })),
           total,
-          delivery_location: { lat: Number(lat), lng: Number(lng) },
+          delivery_location: { lat: location.lat, lng: location.lng },
         },
         token,
         idempotencyKey,
@@ -109,47 +147,56 @@ export default function CheckoutPage() {
               </div>
             </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <div className="flex items-center gap-2">
-                <MapPin className="h-4 w-4 text-rose-600" />
-                <h2 className="text-sm font-bold text-slate-900">
-                  Delivery Location (WGS84 Coordinates)
-                </h2>
-              </div>
-              <div className="mt-3 grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs font-medium text-slate-600">
-                    Latitude
-                  </label>
-                  <input
-                    type="number"
-                    step="0.0001"
-                    required
-                    value={lat}
-                    onChange={(e) => setLat(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-xs focus:border-rose-500 focus:bg-white focus:outline-none"
-                  />
+            <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MapPin className="h-4 w-4 text-rose-600" />
+                  <h2 className="text-sm font-bold text-slate-900">
+                    Delivery Location
+                  </h2>
                 </div>
-                <div>
-                  <label className="text-xs font-medium text-slate-600">
-                    Longitude
-                  </label>
-                  <input
-                    type="number"
-                    step="0.0001"
-                    required
-                    value={lng}
-                    onChange={(e) => setLng(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-xs focus:border-rose-500 focus:bg-white focus:outline-none"
-                  />
-                </div>
+                {location && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                    <CheckCircle2 className="h-3 w-3" /> Captured
+                  </span>
+                )}
               </div>
+
+              <button
+                type="button"
+                disabled={locating}
+                onClick={handleShareLocation}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-600 transition hover:bg-rose-100 disabled:opacity-60"
+              >
+                {locating ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <MapPin className="h-4 w-4" />
+                )}
+                {locating
+                  ? 'Getting your live location...'
+                  : location
+                    ? 'Update Live Location'
+                    : 'Share Live Location'}
+              </button>
+
+              {location && (
+                <p className="text-center font-mono text-xs text-slate-600">
+                  {location.lat}, {location.lng}
+                </p>
+              )}
+
+              {locationError && (
+                <p className="text-xs font-medium text-rose-600">
+                  {locationError}
+                </p>
+              )}
             </div>
 
             <button
               type="submit"
-              disabled={submitting}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3.5 text-sm font-extrabold text-white shadow-md transition hover:bg-emerald-700 disabled:opacity-60"
+              disabled={submitting || !location}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3.5 text-sm font-extrabold text-white shadow-md transition hover:bg-emerald-700 disabled:opacity-50"
             >
               {submitting ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
